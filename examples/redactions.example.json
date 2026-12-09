@@ -1,0 +1,22 @@
+{
+  "rules": [
+    {
+      "pattern": "sk-[A-Za-z0-9]{20,}",
+      "replacement": "[REDACTED_API_KEY]",
+      "regex": true,
+      "ignore_case": false
+    },
+    {
+      "pattern": "secret-project-codename",
+      "replacement": "Project A",
+      "regex": false,
+      "ignore_case": true
+    },
+    {
+      "pattern": "C:\\\\Users\\\\[^\\\\\\s]+",
+      "replacement": "C:\\Users\\<USER>",
+      "regex": true,
+      "ignore_case": true
+    }
+  ]
+}
