@@ -149,8 +149,9 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "bus_sections",
-        "description": "Retrieve exact sections from a hybrid preview, or the full source. Batch selectors such as ['7:s2,s3','8:*','9:?literal']. Search matches whole sections containing the text. No cursor changes.",
+        "description": "Retrieve exact sections from a hybrid preview, or the full source. Batch selectors such as ['7:s2,s3','8:*','9:?literal']. One row per message. matches maps 1-based selector positions to IDs. No cursor changes.",
         "inputSchema": {"type": "object", "required": ["items"], "properties": {
+            "per_selector": {"type": "boolean", "default": False},
             "items": {"type": "array", "minItems": 1, "items": {"type": "string"}}}},
     },
     {
@@ -459,7 +460,7 @@ class BusMCPServer:
                 return self._format_messages(res["messages"], fmt), False
 
             if name == "bus_sections":
-                return hybrid.sections(self.store, args["items"]), False
+                return hybrid.sections(self.store, args["items"], per_selector=args.get("per_selector", False)), False
 
             if name == "bus_search":
                 msgs = self.store.search(

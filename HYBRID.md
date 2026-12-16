@@ -53,6 +53,8 @@ Use `--format hybrid` with `read`, `wait` or `search`. In MCP use `bus_send(dial
 python -I bin/bus.py sections --dir .review 7:s2,s4 "8:?cache.cc:43" "9:*"
 ```
 
+Requests for the same sequence share one result, ordered by the first occurrence of that sequence. Each section appears once, including when both a literal search and an ID select it. Equal text from distinct sections or messages stays distinct. For multiple selectors on one sequence, `matches` maps each 1-based input position to its section IDs, `[]` for no hits, or `"*"` for a full read. A full selector returns the entire body once. All selectors must still be valid. `partial` describes the union. Older consumers expecting one row per input can use `--per-selector` or MCP `per_selector=true`.
+
 The corresponding MCP call is `bus_sections(items=["7:s2,s4","8:?cache.cc:43","9:*"])`. The hybrid page and section replies are JSON objects with `hybrid` set to 1 and a `messages` list. A preview never consumes the inbox. Combining it with `--update-cursor` fails before a read or wait. Page using `--since N --limit K`, including when `--all` bypasses the cursor. A normal consuming read advances the cursor. Reply rules are independent.
 
 ## Boundaries and reconstruction
