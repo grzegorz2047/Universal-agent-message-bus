@@ -182,7 +182,7 @@ def cmd_cancel(args: argparse.Namespace) -> int:
 
 def cmd_knowledge(args: argparse.Namespace) -> int:
     store = store_mod.BusStore(common.resolve_bus_dir(args.bus_dir))
-    fields = ("scope", "key", "kind", "value", "evidence", "reason", "id", "request_id", "since")
+    fields = ("scope", "key", "kind", "value", "evidence", "reason", "id", "request_id", "since", "explain")
     params = {name: getattr(args, name) for name in fields if getattr(args, name) is not None}
     try:
         if args.depends is not None:
@@ -568,6 +568,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--reason", help="Reason for refutation or retraction")
     sp.add_argument("--request-id", help="Optional retry key scoped to this writer")
     sp.add_argument("--since", type=int, help="Exclusive knowledge revision")
+    sp.add_argument("--explain", action="store_true", default=None, help="Include reasons behind rechecks in show")
     sp.set_defaults(func=cmd_knowledge)
 
     sp = sub.add_parser("sections", help="Fetch exact text without advancing a cursor")

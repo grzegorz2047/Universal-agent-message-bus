@@ -165,6 +165,7 @@ TOOLS: list[dict[str, Any]] = [
                             "depends": {"type": "array", "items": {"type": "integer", "minimum": 1}},
                             "since": {"type": "integer", "minimum": 0},
                             "request_id": {"type": "string"},
+                            "explain": {"type": "boolean", "description": "Include recheck causes in show."},
                         }},
     },
     {

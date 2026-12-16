@@ -75,6 +75,8 @@ def _fold(events):
         row = claims[e["id"]]
         if action == "verify":
             row.setdefault("verified_by", {})[e["by"]] = e["evidence"]
+            if e["evidence"] == row["evidence"]:
+                row.setdefault("same_evidence", []).append(e["by"])
         else:
             row["status"] = "refuted" if action == "refute" else "retracted"
             row["retired_by"] = e["by"]
@@ -103,7 +105,26 @@ def _fold(events):
     return claims
 
 
-def _view(store, conn, action, scope=None, id=None, since=None):
+def _explain(state, rows):
+    """Include just the missing context for recheck references, once per ID."""
+    seen = {row["id"] for row in rows}
+    pending = [parent for row in rows for parent in row.get("recheck", ())]
+    causes = {}
+    while pending:
+        parent = pending.pop()
+        if parent in seen:
+            continue
+        seen.add(parent)
+        row = state[parent]
+        causes[str(parent)] = {k: row[k] for k in ("status", "reason", "counterevidence", "recheck",
+                                                  "scope", "key") if k in row}
+        pending.extend(row.get("recheck", ()))
+    return causes
+
+
+def _view(store, conn, action, scope=None, id=None, since=None, explain=False):
+    if not isinstance(explain, bool) or (explain and action != "show"):
+        raise ValueError("explain is a boolean for show only")
     if scope is not None:
         _label(scope, "scope")
     if id is not None:
@@ -131,7 +152,10 @@ def _view(store, conn, action, scope=None, id=None, since=None):
     else:
         previous = _fold([e for e in events if e["revision"] <= since])
         rows = [r for n, r in selected.items() if previous.get(n) != r]
-    return {"revision": revision, "claims": rows}
+    result = {"revision": revision, "claims": rows}
+    if explain:
+        result["causes"] = _explain(state, rows)
+    return result
 
 
 def _prepare(action, args, redact):
@@ -193,7 +217,7 @@ def command(store, action, *, agent=None, request_id=None, redact=str, **args):
         raise ValueError("unknown knowledge action")
     store.ensure_initialized()
     if action not in WRITES:
-        if request_id is not None or set(args) - {"scope", "id", "since"}:
+        if request_id is not None or set(args) - {"scope", "id", "since", "explain"}:
             raise ValueError("unexpected knowledge read fields")
         with store._read_conn() as conn:
             conn.execute("BEGIN")
