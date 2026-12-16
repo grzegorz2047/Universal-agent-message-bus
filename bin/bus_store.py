@@ -1571,7 +1571,7 @@ class BusStore:
             sender = msg["from"]
             dst = target_dir / f"{seq:04d}-{sender}.md"
             tmp = target_dir / f".tmp-{seq:04d}-{sender}-{os.getpid()}.md"
-            tmp.write_text(codec.format_markdown_message(msg), encoding="utf-8", newline="\n")
+            tmp.write_bytes(codec.format_markdown_message(msg).encode("utf-8"))
             os.replace(tmp, dst)
             written += 1
         return written
