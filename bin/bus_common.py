@@ -117,6 +117,22 @@ def next_seq_locked(bus_dir: Path) -> int:
     return n
 
 
+def _yaml_scalar(value: str) -> str:
+    """Safely format a YAML scalar, quoting if it contains special YAML syntax characters."""
+    cleaned = value.replace("\r\n", " ").replace("\n", " ").strip()
+    if not cleaned:
+        return '""'
+    needs_quote = (
+        any(ch in cleaned for ch in (":", "#", ",", "[", "]", "{", "}", '"', "'", "\t"))
+        or cleaned[0] in ("-", "?", "&", "*", "!", "|", ">", "%", "@", "`")
+        or cleaned.lower() in ("true", "false", "yes", "no", "null", "none", "~")
+    )
+    if needs_quote:
+        escaped = cleaned.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return cleaned
+
+
 def format_frontmatter(
     *,
     seq: int,
@@ -130,8 +146,8 @@ def format_frontmatter(
     timestamp: str | None = None,
 ) -> str:
     ts = timestamp or datetime.datetime.now().astimezone().isoformat(timespec="seconds")
-    to_str = ", ".join(recipients)
-    refs_str = ", ".join(refs)
+    to_str = ", ".join(_yaml_scalar(r) for r in recipients)
+    refs_str = ", ".join(_yaml_scalar(r) for r in refs)
     nr_str = "true" if needs_reply else "false"
     return (
         "---\n"
@@ -142,7 +158,7 @@ def format_frontmatter(
         f"kind: {kind}\n"
         f"in_reply_to: {in_reply_to}\n"
         f"needs_reply: {nr_str}\n"
-        f"topic: {topic}\n"
+        f"topic: {_yaml_scalar(topic)}\n"
         f"refs: [{refs_str}]\n"
         "---\n"
     )
@@ -250,12 +266,13 @@ def load_cursor_seq(bus_dir: Path, agent: str) -> int:
 def save_cursor(bus_dir: Path, agent: str, max_seq: int, seen_files: set[str]) -> None:
     ensure_bus_dirs(bus_dir)
     cursors_dir = bus_dir / "cursors"
-    cursor_tmp = cursors_dir / f".tmp-{agent}.txt"
+    pid = os.getpid()
+    cursor_tmp = cursors_dir / f".tmp-{agent}-{pid}.txt"
     cursor_dst = cursors_dir / f"{agent}.txt"
     cursor_tmp.write_text(f"{max_seq:04d}\n", encoding="utf-8")
     os.replace(cursor_tmp, cursor_dst)
 
-    seen_tmp = cursors_dir / f".tmp-{agent}-seen.txt"
+    seen_tmp = cursors_dir / f".tmp-{agent}-seen-{pid}.txt"
     seen_dst = cursors_dir / f"{agent}-seen.txt"
     sorted_seen = "\n".join(sorted(seen_files)) + ("\n" if seen_files else "")
     seen_tmp.write_text(sorted_seen, encoding="utf-8")

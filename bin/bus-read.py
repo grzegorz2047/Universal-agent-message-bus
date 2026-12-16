@@ -68,14 +68,21 @@ def main(argv: list[str] | None = None) -> int:
         matched.append(meta)
         new_seen.add(path.name)
 
-    if args.limit > 0:
+    if args.limit > 0 and len(matched) > args.limit:
+        dropped = matched[: -args.limit]
         matched = matched[-args.limit :]
+        for dm in dropped:
+            new_seen.discard(dm["filename"])
 
     if args.update_cursor and agent:
-        # Preserve all already-seen filenames plus every file we scanned up to max_seq.
-        for _s, _sender, path in all_files:
-            new_seen.add(path.name)
-        common.save_cursor(bus_dir, agent, max_seq, new_seen)
+        if args.limit > 0:
+            # Advance cursor only to the highest seq actually delivered or intentionally filtered out.
+            delivered_max = max((int(m["seq"]) for m in matched), default=cursor_seq)
+            common.save_cursor(bus_dir, agent, max(cursor_seq, delivered_max), new_seen)
+        else:
+            for _s, _sender, path in all_files:
+                new_seen.add(path.name)
+            common.save_cursor(bus_dir, agent, max_seq, new_seen)
 
     if args.as_json:
         print(json.dumps(matched, indent=2, ensure_ascii=False))

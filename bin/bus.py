@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+"""Unified CLI for Universal Agent Message Bus v2 (SQLite WAL + S-exp + Leases + Blackboard + MCP).
+
+Zero external dependencies (Python 3.9+ stdlib only).
+
+Subcommands:
+    init       Initialize a v2 SQLite WAL bus directory and copy PROTOCOL.md
+    send       Publish a validated message (hard turn-cap, step-budget, epistemic fields, blob dedup)
+    read       Read unread/filtered messages in sexp|compact|md|json with atomic cursor updates
+    wait       Low-latency adaptive SQLite watcher (wakes on messages or resource lease release)
+    search     Fast FTS5 full-text search across historical messages
+    lease      Acquire, renew, release, get, or list atomic TTL+PID-checked resource leases
+    state      Get, set, delete, or list versioned Blackboard entries (optimistic concurrency)
+    blob       Put, get, or list content-addressable Claim-Check blobs (@blob:<id>)
+    status     Compact operational briefing (leases, blackboard, cursors, unread/pending replies)
+    migrate    Import a v1 filesystem bus (messages/*.md + cursors/*.txt) into SQLite WAL
+    export-md  Export SQLite messages to human-readable Markdown files
+    mcp        Start the zero-dependency JSON-RPC 2.0 MCP stdio server
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bus_codec as codec
+import bus_common as common
+import bus_store as store_mod
+
+
+def _split_csv(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    return [x.strip() for x in raw.split(",") if x.strip() and x.strip() != "-"]
+
+
+def _resolve_recipients(sender: str, explicit_to: str | None) -> list[str]:
+    raw_to = explicit_to if explicit_to is not None else os.environ.get("BUS_TO", "")
+    parsed = [common.validate_agent_name(x, "recipient") for x in raw_to.split(",") if x.strip()]
+    if parsed:
+        return parsed
+    peers_env = os.environ.get("BUS_PEERS", "")
+    if peers_env.strip():
+        peers = [common.validate_agent_name(x, "peer") for x in peers_env.split(",") if x.strip()]
+        others = [p for p in peers if p != sender]
+        if others:
+            return others
+    return ["all"]
+
+
+def _print_messages(msgs: list[dict[str, Any]], fmt: str) -> None:
+    if fmt == "json":
+        print(json.dumps(msgs, indent=2, ensure_ascii=False))
+    elif fmt == "compact":
+        for m in msgs:
+            print(codec.format_compact_line(m))
+    elif fmt == "md":
+        for idx, m in enumerate(msgs):
+            if idx > 0:
+                print("\n" + "=" * 72 + "\n")
+            print(codec.format_markdown_message(m).rstrip())
+    else:
+        print(codec.format_sexp_messages(msgs))
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    bus_dir = common.resolve_bus_dir(args.bus_dir)
+    agents = _split_csv(args.agents)
+    store = store_mod.BusStore(bus_dir)
+    store.init(
+        agents=agents,
+        mirror_md=args.mirror_md,
+        default_max_turns=args.max_turns,
+        default_step_budget=args.step_budget,
+    )
+
+    repo_protocol = Path(__file__).resolve().parent.parent / "PROTOCOL.md"
+    dst_protocol = bus_dir / "PROTOCOL.md"
+    if repo_protocol.is_file() and (args.force_protocol or not dst_protocol.exists()):
+        shutil.copy2(repo_protocol, dst_protocol)
+
+    print(f"Initialized v2 agent bus (SQLite WAL) at: {bus_dir}")
+    if agents:
+        print(f"Initialized cursors for: {', '.join(agents)}")
+    if args.mirror_md:
+        print("Markdown mirroring: enabled (messages/*.md)")
+    return 0
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    bus_dir = common.resolve_bus_dir(args.bus_dir)
+    raw_sender = args.sender or os.environ.get("BUS_FROM", "").strip()
+    if not raw_sender:
+        print("bus send: --from or BUS_FROM is required", file=sys.stderr)
+        return 2
+
+    if args.body is not None:
+        body = args.body
+    elif args.body_file is not None:
+        body = Path(args.body_file).read_text(encoding="utf-8")
+    elif not sys.stdin.isatty():
+        body = sys.stdin.buffer.read().decode("utf-8")
+    else:
+        body = ""
+
+    blob_payload = None
+    if args.blob_file:
+        blob_payload = Path(args.blob_file).read_text(encoding="utf-8")
+
+    needs_reply = common.parse_bool_flag(args.needs_reply) if args.needs_reply is not None else False
+    store = store_mod.BusStore(bus_dir)
+    try:
+        sender = common.validate_agent_name(raw_sender, "sender")
+        recipients = _resolve_recipients(sender, args.to)
+        msg = store.send(
+            sender=sender,
+            recipients=recipients,
+            act_or_kind=args.act,
+            topic=args.topic,
+            body=body,
+            needs_reply=needs_reply,
+            in_reply_to=args.in_reply_to,
+            refs=_split_csv(args.refs),
+            verdict=args.verdict,
+            confidence=args.confidence,
+            verified=args.verified,
+            assumptions=args.assumption or [],
+            unknowns=args.unknown or [],
+            dialect=args.dialect,
+            trace_id=args.trace_id,
+            step_budget=args.step_budget,
+            blob_payload=blob_payload,
+            blob_kind=args.blob_kind,
+            blob_label=args.blob_label,
+            auto_dedup_env=not args.no_auto_dedup,
+            redact=args.redact or bool(args.redact_config),
+            redact_config=args.redact_config,
+            max_turns=args.max_turns,
+            force=args.force,
+            allow_empty=args.allow_empty,
+            mirror_md=True if args.mirror_md else None,
+        )
+    except (store_mod.TurnCapExceededError, store_mod.StepBudgetExhaustedError) as exc:
+        print(f"bus send: GUARDRAIL BLOCKED: {exc}", file=sys.stderr)
+        return 4
+    except (ValueError, store_mod.BusError) as exc:
+        print(f"bus send: {exc}", file=sys.stderr)
+        return 2
+
+    if args.format == "seq":
+        print(msg["seq"])
+    elif args.format == "json":
+        print(json.dumps(msg, indent=2, ensure_ascii=False))
+    else:
+        print(codec.format_sexp_message(msg))
+    return 0
+
+
+def cmd_read(args: argparse.Namespace) -> int:
+    bus_dir = common.resolve_bus_dir(args.bus_dir)
+    agent = args.agent or os.environ.get("BUS_FROM", "").strip() or None
+    store = store_mod.BusStore(bus_dir)
+    try:
+        msgs = store.read(
+            agent=agent,
+            since=args.since,
+            read_all=args.read_all,
+            include_self=args.include_self,
+            to_me_only=args.to_me_only,
+            needs_reply_only=args.needs_reply_only,
+            topic=args.topic,
+            trace_id=args.trace_id,
+            act=args.act,
+            limit=args.limit,
+            update_cursor=args.update_cursor,
+        )
+    except ValueError as exc:
+        print(f"bus read: {exc}", file=sys.stderr)
+        return 2
+    if msgs or args.format in ("json", "sexp"):
+        _print_messages(msgs, args.format)
+    return 0
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    bus_dir = common.resolve_bus_dir(args.bus_dir)
+    agent = args.agent or os.environ.get("BUS_FROM", "").strip() or None
+    store = store_mod.BusStore(bus_dir)
+    res = store.wait(
+        agent=agent,
+        since=args.since,
+        to_me_only=args.to_me_only,
+        on_lease_free=args.on_lease_free,
+        min_interval=args.min_interval,
+        max_interval=args.max_interval,
+        timeout=args.timeout,
+        update_cursor=args.update_cursor,
+        parent_pid=args.parent_pid,
+    )
+    if not res["woke"]:
+        if res["reason"] == "timeout":
+            print("no new message", flush=True)
+            return 124
+        return 0
+    if res["reason"] == "lease_free":
+        print(f"lease_free: {res['resource']}", flush=True)
+        return 0
+    _print_messages(res["messages"], args.format)
+    return 0
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    bus_dir = common.resolve_bus_dir(args.bus_dir)
+    store = store_mod.BusStore(bus_dir)
+    msgs = store.search(args.query, limit=args.limit, topic=args.topic)
+    _print_messages(msgs, args.format)
+    return 0
+
+
+def cmd_lease(args: argparse.Namespace) -> int:
+    bus_dir = common.resolve_bus_dir(args.bus_dir)
+    store = store_mod.BusStore(bus_dir)
+    owner = args.owner or os.environ.get("BUS_FROM", "").strip() or None
+    try:
+        if args.action == "list":
+            print(json.dumps(store.list_leases(), indent=2, ensure_ascii=False))
+            return 0
+        if not args.resource:
+            print("bus lease: --resource is required", file=sys.stderr)
+            return 2
+        if args.action == "get":
+            print(json.dumps(store.get_lease(args.resource), indent=2, ensure_ascii=False))
+            return 0
+        if args.action in ("acquire", "renew"):
+            if not owner:
+                print("bus lease: --owner or BUS_FROM is required", file=sys.stderr)
+                return 2
+            lease = store.acquire_lease(
+                resource=args.resource,
+                owner=owner,
+                purpose=args.purpose or "",
+                ttl_s=args.ttl,
+                pid=args.pid,
+            )
+            print(json.dumps(lease, indent=2, ensure_ascii=False))
+            return 0
+        if args.action == "release":
+            released = store.release_lease(resource=args.resource, owner=owner, force=args.force)
+            print(json.dumps({"released": released, "resource": args.resource}))
+            return 0
+    except store_mod.LeaseConflictError as exc:
+        print(json.dumps({"error": "lease_conflict", "message": str(exc), "holder": exc.holder}), file=sys.stderr)
+        return 3
+    except ValueError as exc:
+        print(f"bus lease: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def cmd_state(args: argparse.Namespace) -> int:
+    bus_dir = common.resolve_bus_dir(args.bus_dir)
+    store = store_mod.BusStore(bus_dir)
+    owner = args.owner or os.environ.get("BUS_FROM", "").strip() or None
+    try:
+        if args.action == "list":
+            print(json.dumps(store.list_state(args.prefix or ""), indent=2, ensure_ascii=False))
+            return 0
+        if not args.key:
+            print("bus state: --key is required", file=sys.stderr)
+            return 2
+        if args.action == "get":
+            print(json.dumps(store.get_state(args.key), indent=2, ensure_ascii=False))
+            return 0
+        if args.action == "delete":
+            print(json.dumps({"deleted": store.delete_state(args.key), "key": args.key}))
+            return 0
+        if args.action == "set":
+            if not owner:
+                print("bus state: --owner or BUS_FROM is required", file=sys.stderr)
+                return 2
+            raw_val = args.value if args.value is not None else sys.stdin.read()
+            try:
+                parsed_val = json.loads(raw_val)
+            except json.JSONDecodeError:
+                parsed_val = raw_val.strip()
+            res = store.set_state(
+                key=args.key,
+                value=parsed_val,
+                owner=owner,
+                expected_version=args.expected_version,
+                ttl_s=args.ttl,
+            )
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+    except store_mod.VersionConflictError as exc:
+        print(json.dumps({"error": "version_conflict", "message": str(exc), "current_version": exc.current_version}), file=sys.stderr)
+        return 3
+    except ValueError as exc:
+        print(f"bus state: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def cmd_blob(args: argparse.Namespace) -> int:
+    bus_dir = common.resolve_bus_dir(args.bus_dir)
+    store = store_mod.BusStore(bus_dir)
+    if args.action == "list":
+        print(json.dumps(store.list_blobs(args.limit), indent=2, ensure_ascii=False))
+        return 0
+    if args.action == "get":
+        if not args.blob_id:
+            print("bus blob: --id is required", file=sys.stderr)
+            return 2
+        blob = store.get_blob(args.blob_id)
+        if not blob:
+            print(f"bus blob: not found: {args.blob_id}", file=sys.stderr)
+            return 1
+        if args.raw:
+            sys.stdout.write(blob["content"])
+        else:
+            print(json.dumps(blob, indent=2, ensure_ascii=False))
+        return 0
+    if args.action == "put":
+        owner = args.owner or os.environ.get("BUS_FROM", "").strip() or "cli"
+        content = Path(args.file).read_text(encoding="utf-8") if args.file else sys.stdin.buffer.read().decode("utf-8")
+        res = store.put_blob(content=content, created_by=owner, kind=args.kind, label=args.label)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    return 2
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    bus_dir = common.resolve_bus_dir(args.bus_dir)
+    agent = args.agent or os.environ.get("BUS_FROM", "").strip() or None
+    store = store_mod.BusStore(bus_dir)
+    snap = store.status(agent=agent)
+    if args.format == "json":
+        print(json.dumps(snap, indent=2, ensure_ascii=False))
+    else:
+        print(codec.format_sexp_status(snap))
+    return 0
+
+
+def cmd_migrate(args: argparse.Namespace) -> int:
+    bus_dir = common.resolve_bus_dir(args.bus_dir)
+    store = store_mod.BusStore(bus_dir)
+    report = store.migrate_v1_dir(args.source_dir, dedup_env=not args.no_dedup_env)
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_export_md(args: argparse.Namespace) -> int:
+    bus_dir = common.resolve_bus_dir(args.bus_dir)
+    store = store_mod.BusStore(bus_dir)
+    out_dir = Path(args.out_dir) if args.out_dir else None
+    count = store.export_markdown(out_dir=out_dir, since=args.since)
+    print(f"Exported {count} messages to Markdown.")
+    return 0
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    import importlib.util
+
+    mcp_path = Path(__file__).resolve().parent / "bus-mcp.py"
+    spec = importlib.util.spec_from_file_location("bus_mcp", mcp_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mcp_argv: list[str] = []
+    if args.bus_dir:
+        mcp_argv += ["--dir", args.bus_dir]
+    if args.agent:
+        mcp_argv += ["--agent", args.agent]
+    if args.peers:
+        mcp_argv += ["--peers", args.peers]
+    return int(mod.main(mcp_argv))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="bus.py",
+        description="Universal Agent Message Bus v2 (SQLite WAL + S-exp + Leases + Blackboard + MCP).",
+    )
+    p.add_argument("--dir", dest="bus_dir", default=None, help="Bus directory (default: $AGENT_BUS_DIR or ./.agent-bus)")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    # init
+    sp = sub.add_parser("init", help="Initialize a v2 SQLite WAL bus directory")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("--agents", default="", help="Comma-separated agent names")
+    sp.add_argument("--mirror-md", action="store_true", help="Also mirror messages to messages/*.md")
+    sp.add_argument("--max-turns", type=int, default=4, help="Default hard turn cap per topic without new refs")
+    sp.add_argument("--step-budget", type=int, default=8, help="Default hop budget per reply chain")
+    sp.add_argument("--force-protocol", action="store_true")
+    sp.set_defaults(func=cmd_init)
+
+    # send
+    sp = sub.add_parser("send", help="Publish a validated message")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("--from", dest="sender", default=None)
+    sp.add_argument("--to", default=None)
+    sp.add_argument("--act", "--kind", dest="act", required=True, help="req|rev|ans|ana|prop|stat|fyi|ack|esc (or v1 kind)")
+    sp.add_argument("--topic", required=True)
+    sp.add_argument("--in-reply-to", default=None)
+    sp.add_argument("--needs-reply", default="false")
+    sp.add_argument("--refs", default="")
+    sp.add_argument("--verdict", default=None, help="ACCEPT|REVISE|BLOCKED|GO|NO_GO|NONE")
+    sp.add_argument("--confidence", type=float, default=None)
+    sp.add_argument("--verified", action="store_true", help="Mark as empirically verified by tool/test")
+    sp.add_argument("--assumption", action="append", default=[])
+    sp.add_argument("--unknown", action="append", default=[])
+    sp.add_argument("--dialect", default="text", choices=store_mod.VALID_DIALECTS)
+    sp.add_argument("--trace-id", default=None)
+    sp.add_argument("--step-budget", type=int, default=None)
+    sp.add_argument("--body", default=None)
+    sp.add_argument("--body-file", default=None)
+    sp.add_argument("--blob-file", default=None, help="Attach a large file as content-addressed @blob:<id>")
+    sp.add_argument("--blob-kind", default="text")
+    sp.add_argument("--blob-label", default="")
+    sp.add_argument("--no-auto-dedup", action="store_true")
+    sp.add_argument("--redact", action="store_true")
+    sp.add_argument("--redact-config", default=None)
+    sp.add_argument("--max-turns", type=int, default=None)
+    sp.add_argument("--force", action="store_true", help="Override turn-cap or step-budget guardrail")
+    sp.add_argument("--allow-empty", action="store_true")
+    sp.add_argument("--mirror-md", action="store_true")
+    sp.add_argument("--format", default="seq", choices=["seq", "sexp", "json"])
+    sp.set_defaults(func=cmd_send)
+
+    # read
+    sp = sub.add_parser("read", help="Read unread or filtered messages")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("--agent", default=None)
+    sp.add_argument("--since", type=int, default=None)
+    sp.add_argument("--all", dest="read_all", action="store_true")
+    sp.add_argument("--include-self", action="store_true")
+    sp.add_argument("--to-me-only", action="store_true")
+    sp.add_argument("--needs-reply-only", action="store_true")
+    sp.add_argument("--topic", default=None)
+    sp.add_argument("--trace-id", default=None)
+    sp.add_argument("--act", default=None)
+    sp.add_argument("--limit", type=int, default=0)
+    sp.add_argument("--update-cursor", action="store_true")
+    sp.add_argument("--format", default="sexp", choices=["sexp", "compact", "md", "json"])
+    sp.set_defaults(func=cmd_read)
+
+    # wait
+    sp = sub.add_parser("wait", help="Adaptive low-latency SQLite watcher")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("--agent", default=None)
+    sp.add_argument("--since", type=int, default=None)
+    sp.add_argument("--to-me-only", action="store_true")
+    sp.add_argument("--on-lease-free", default=None, help="Also wake when this resource lease is released")
+    sp.add_argument("--min-interval", type=float, default=0.2)
+    sp.add_argument("--max-interval", type=float, default=2.0)
+    sp.add_argument("--timeout", type=float, default=600.0)
+    sp.add_argument("--update-cursor", action="store_true")
+    sp.add_argument("--parent-pid", type=int, default=None)
+    sp.add_argument("--format", default="sexp", choices=["sexp", "compact", "md", "json"])
+    sp.set_defaults(func=cmd_wait)
+
+    # search
+    sp = sub.add_parser("search", help="FTS5 full-text search across bus history")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("query")
+    sp.add_argument("--topic", default=None)
+    sp.add_argument("--limit", type=int, default=20)
+    sp.add_argument("--format", default="compact", choices=["sexp", "compact", "md", "json"])
+    sp.set_defaults(func=cmd_search)
+
+    # lease
+    sp = sub.add_parser("lease", help="Manage atomic TTL+PID resource leases")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("action", choices=["acquire", "renew", "release", "get", "list"])
+    sp.add_argument("--resource", "-r", default=None)
+    sp.add_argument("--owner", default=None)
+    sp.add_argument("--purpose", default="")
+    sp.add_argument("--ttl", type=float, default=600.0)
+    sp.add_argument("--pid", type=int, default=None)
+    sp.add_argument("--force", action="store_true")
+    sp.set_defaults(func=cmd_lease)
+
+    # state
+    sp = sub.add_parser("state", help="Manage versioned shared Blackboard state")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("action", choices=["get", "set", "delete", "list"])
+    sp.add_argument("--key", "-k", default=None)
+    sp.add_argument("--value", "-v", default=None)
+    sp.add_argument("--owner", default=None)
+    sp.add_argument("--expected-version", type=int, default=None)
+    sp.add_argument("--ttl", type=float, default=None)
+    sp.add_argument("--prefix", default="")
+    sp.set_defaults(func=cmd_state)
+
+    # blob
+    sp = sub.add_parser("blob", help="Content-addressable Claim-Check blob store")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("action", choices=["put", "get", "list"])
+    sp.add_argument("--id", dest="blob_id", default=None)
+    sp.add_argument("--file", default=None)
+    sp.add_argument("--kind", default="text")
+    sp.add_argument("--label", default="")
+    sp.add_argument("--owner", default=None)
+    sp.add_argument("--raw", action="store_true")
+    sp.add_argument("--limit", type=int, default=30)
+    sp.set_defaults(func=cmd_blob)
+
+    # status
+    sp = sub.add_parser("status", help="Compact operational snapshot")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("--agent", default=None)
+    sp.add_argument("--format", default="sexp", choices=["sexp", "json"])
+    sp.set_defaults(func=cmd_status)
+
+    # migrate
+    sp = sub.add_parser("migrate", help="Import a v1 filesystem bus into SQLite WAL")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("source_dir", help="Path to existing v1 bus directory containing messages/")
+    sp.add_argument("--no-dedup-env", action="store_true")
+    sp.set_defaults(func=cmd_migrate)
+
+    # export-md
+    sp = sub.add_parser("export-md", help="Export SQLite messages to Markdown files")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("--out", dest="out_dir", default=None)
+    sp.add_argument("--since", type=int, default=0)
+    sp.set_defaults(func=cmd_export_md)
+
+    # mcp
+    sp = sub.add_parser("mcp", help="Run zero-dependency MCP stdio server")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("--agent", default=None)
+    sp.add_argument("--peers", default=None)
+    sp.set_defaults(func=cmd_mcp)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

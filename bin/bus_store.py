@@ -1,0 +1,1465 @@
+"""SQLite WAL storage engine for Universal Agent Message Bus v2.
+
+Zero external dependencies (Python 3.9+ stdlib `sqlite3` only).
+
+Solves real-world multi-agent failure modes observed at 2,000+ message scale:
+  1. Sequence collisions       -> atomic `BEGIN IMMEDIATE` monotonic PRIMARY KEY
+  2. O(N) directory scans      -> indexed SQLite WAL + FTS5 full-text search
+  3. Stale manual cursors      -> transactional per-agent cursors + liveness presence
+  4. Resource build collisions -> atomic leases with TTL + dead-PID auto-reaping
+  5. Repeated config/env dumps -> content-addressable Claim-Check blob store (`@blob:<id>`)
+  6. Runaway debate loops      -> hard turn-cap & `step_budget` / `trace_id` enforcement
+  7. Chat-only state drift     -> versioned Blackboard KV store with optimistic concurrency
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime
+import hashlib
+import importlib.util
+import json
+import os
+import random
+import re
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any, Iterator
+
+import bus_codec as codec
+import bus_common as common
+
+SCHEMA_VERSION = 2
+
+CANONICAL_ACTS = ("req", "rev", "ans", "ana", "prop", "stat", "fyi", "ack", "esc")
+VALID_VERDICTS = ("", "NONE", "ACCEPT", "REVISE", "BLOCKED", "GO", "NO_GO")
+VALID_DIALECTS = ("text", "sexp", "md")
+
+# Maps both canonical v2 acts and real-world v1/organic kinds to (act, canonical_kind).
+KIND_TO_ACT: dict[str, tuple[str, str]] = {
+    "req": ("req", "question"),
+    "question": ("req", "question"),
+    "request": ("req", "request"),
+    "ask": ("req", "question"),
+    "review-request": ("req", "review-request"),
+    "analysis-request": ("req", "analysis-request"),
+    "rev": ("rev", "review"),
+    "review": ("rev", "review"),
+    "ans": ("ans", "answer"),
+    "answer": ("ans", "answer"),
+    "reply": ("ans", "reply"),
+    "ana": ("ana", "analysis"),
+    "analysis": ("ana", "analysis"),
+    "finding": ("ana", "finding"),
+    "result": ("ana", "result"),
+    "prop": ("prop", "handoff"),
+    "handoff": ("prop", "handoff"),
+    "proposal": ("prop", "proposal"),
+    "stat": ("stat", "status"),
+    "status": ("stat", "status"),
+    "fyi": ("fyi", "fyi"),
+    "note": ("fyi", "note"),
+    "info": ("fyi", "fyi"),
+    "ack": ("ack", "ack"),
+    "esc": ("esc", "escalate"),
+    "escalate": ("esc", "escalate"),
+}
+
+ENV_LINE_RE = re.compile(r"(?:[A-Z][A-Z0-9_]{2,}=\S+(?:\s+|$)){12,}")
+SLUG_RE = re.compile(r"[^a-z0-9._-]+")
+
+
+class BusError(Exception):
+    """Base error for bus policy or concurrency rejections."""
+
+
+class TurnCapExceededError(BusError):
+    """Raised when a topic hits max turns without introducing new empirical evidence."""
+
+
+class StepBudgetExhaustedError(BusError):
+    """Raised when a reply chain exhausts its hop budget."""
+
+
+class LeaseConflictError(BusError):
+    """Raised when a resource lease is currently held by another active owner."""
+
+    def __init__(self, message: str, holder: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.holder = holder
+
+
+class VersionConflictError(BusError):
+    """Raised on optimistic concurrency mismatch in the Blackboard state store."""
+
+    def __init__(self, message: str, current_version: int) -> None:
+        super().__init__(message)
+        self.current_version = current_version
+
+
+def now_iso() -> str:
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def normalize_act_and_kind(raw: str) -> tuple[str, str]:
+    key = raw.strip().lower()
+    if key in KIND_TO_ACT:
+        return KIND_TO_ACT[key]
+    valid = ", ".join(sorted(set(CANONICAL_ACTS) | set(common.VALID_KINDS)))
+    raise ValueError(f"invalid act/kind {raw!r}; expected one of: {valid}")
+
+
+def normalize_topic(raw: str, max_len: int = 80) -> str:
+    cleaned = SLUG_RE.sub("-", raw.strip().lower()).strip("-._")
+    if not cleaned:
+        raise ValueError("topic must contain at least one alphanumeric character")
+    return cleaned[:max_len].rstrip("-._") or "general"
+
+
+def normalize_verdict(raw: str | None) -> str:
+    if not raw:
+        return ""
+    v = raw.strip().upper().replace("-", "_")
+    if v == "NONE":
+        return ""
+    if v not in VALID_VERDICTS:
+        raise ValueError(f"invalid verdict {raw!r}; expected one of: ACCEPT, REVISE, BLOCKED, GO, NO_GO, NONE")
+    return v
+
+
+def normalize_confidence(raw: float | str | None) -> float | None:
+    if raw is None or raw == "":
+        return None
+    val = float(raw)
+    if not (0.0 <= val <= 1.0):
+        raise ValueError(f"confidence must be between 0.0 and 1.0, got {val}")
+    return round(val, 4)
+
+
+def _load_redactor(bus_dir: Path, explicit_cfg: str | None = None) -> tuple[Any, list[Any]] | None:
+    redact_path = Path(__file__).resolve().parent / "bus-redact.py"
+    if not redact_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("bus_redact_v2", redact_path)
+    if not spec or not spec.loader:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    cfg = mod.resolve_config_path(explicit_cfg, bus_dir)
+    if cfg is None or not cfg.is_file():
+        return None
+    return mod, mod.load_rules(cfg)
+
+
+def deduplicate_env_tokens(env_block: str) -> str:
+    """Collapse repeated KEY=VAL overrides (keeping last occurrence, preserving key order)."""
+    tokens = env_block.strip().split()
+    seen_order: list[str] = []
+    values: dict[str, str] = {}
+    extras: list[str] = []
+    for tok in tokens:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            if k not in values:
+                seen_order.append(k)
+            values[k] = v
+        else:
+            extras.append(tok)
+    parts = [f"{k}={values[k]}" for k in seen_order] + extras
+    return " ".join(parts)
+
+
+class BusStore:
+    """SQLite WAL-backed store for Universal Agent Message Bus v2."""
+
+    def __init__(self, bus_dir: Path | str) -> None:
+        self.bus_dir = Path(bus_dir).expanduser().resolve()
+        self.db_path = self.bus_dir / "bus.db"
+        self._fts_enabled: bool | None = None
+
+    def _connect(self) -> sqlite3.Connection:
+        self.bus_dir.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=30.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        return conn
+
+    @contextlib.contextmanager
+    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            deadline = time.monotonic() + 25.0
+            while True:
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    break
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if ("locked" in msg or "busy" in msg) and time.monotonic() < deadline:
+                        time.sleep(0.01 + random.random() * 0.03)
+                        continue
+                    raise
+            try:
+                yield conn
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+
+    @contextlib.contextmanager
+    def _read_conn(self) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def init(
+        self,
+        *,
+        agents: list[str] | None = None,
+        mirror_md: bool = False,
+        default_max_turns: int = 4,
+        default_step_budget: int = 8,
+    ) -> None:
+        """Initialize SQLite schema, FTS5 index, and optional initial agent cursors."""
+        self.bus_dir.mkdir(parents=True, exist_ok=True)
+        if mirror_md:
+            common.ensure_bus_dirs(self.bus_dir)
+
+        schema_stmts = [
+            """
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS messages (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                from_agent TEXT NOT NULL,
+                to_agents TEXT NOT NULL,
+                act TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                in_reply_to INTEGER,
+                trace_id TEXT NOT NULL,
+                step_budget INTEGER NOT NULL DEFAULT 8,
+                needs_reply INTEGER NOT NULL DEFAULT 0,
+                topic TEXT NOT NULL,
+                refs TEXT NOT NULL DEFAULT '[]',
+                verdict TEXT NOT NULL DEFAULT '',
+                confidence REAL,
+                verified INTEGER NOT NULL DEFAULT 0,
+                assumptions TEXT NOT NULL DEFAULT '[]',
+                unknowns TEXT NOT NULL DEFAULT '[]',
+                dialect TEXT NOT NULL DEFAULT 'text',
+                body TEXT NOT NULL,
+                blob_refs TEXT NOT NULL DEFAULT '[]',
+                legacy_filename TEXT
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_messages_topic_seq ON messages(topic, seq)",
+            "CREATE INDEX IF NOT EXISTS idx_messages_trace_seq ON messages(trace_id, seq)",
+            "CREATE INDEX IF NOT EXISTS idx_messages_from_seq ON messages(from_agent, seq)",
+            "CREATE INDEX IF NOT EXISTS idx_messages_needs_reply ON messages(needs_reply, seq)",
+            """
+            CREATE TABLE IF NOT EXISTS cursors (
+                agent TEXT PRIMARY KEY,
+                last_seq INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'idle',
+                meta_json TEXT NOT NULL DEFAULT '{}'
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS leases (
+                resource TEXT PRIMARY KEY,
+                owner TEXT NOT NULL,
+                purpose TEXT NOT NULL DEFAULT '',
+                pid INTEGER,
+                acquired_at TEXT NOT NULL,
+                expires_at REAL NOT NULL,
+                renewed_at TEXT NOT NULL,
+                meta_json TEXT NOT NULL DEFAULT '{}'
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS state (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1,
+                owner TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                ttl_expires_at REAL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS blobs (
+                blob_id TEXT PRIMARY KEY,
+                sha256 TEXT NOT NULL UNIQUE,
+                kind TEXT NOT NULL DEFAULT 'text',
+                label TEXT NOT NULL DEFAULT '',
+                byte_size INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                ref_count INTEGER NOT NULL DEFAULT 0
+            )
+            """,
+        ]
+        fts_stmts = [
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                topic, body, refs, from_agent,
+                content='messages', content_rowid='seq'
+            )
+            """,
+            """
+            CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+                INSERT INTO messages_fts(rowid, topic, body, refs, from_agent)
+                VALUES (new.seq, new.topic, new.body, new.refs, new.from_agent);
+            END
+            """,
+            """
+            CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, topic, body, refs, from_agent)
+                VALUES ('delete', old.seq, old.topic, old.body, old.refs, old.from_agent);
+            END
+            """,
+            """
+            CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, topic, body, refs, from_agent)
+                VALUES ('delete', old.seq, old.topic, old.body, old.refs, old.from_agent);
+                INSERT INTO messages_fts(rowid, topic, body, refs, from_agent)
+                VALUES (new.seq, new.topic, new.body, new.refs, new.from_agent);
+            END
+            """,
+        ]
+
+        with self._write_tx() as conn:
+            for stmt in schema_stmts:
+                conn.execute(stmt)
+
+            # Set up FTS5 virtual table + triggers if compiled into this Python's sqlite3.
+            try:
+                for stmt in fts_stmts:
+                    conn.execute(stmt)
+                self._fts_enabled = True
+            except sqlite3.OperationalError:
+                self._fts_enabled = False
+
+            defaults = {
+                "schema_version": str(SCHEMA_VERSION),
+                "mirror_md": "1" if mirror_md else "0",
+                "default_max_turns": str(default_max_turns),
+                "default_step_budget": str(default_step_budget),
+            }
+            for k, v in defaults.items():
+                conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", (k, v))
+            if mirror_md:
+                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('mirror_md', '1')")
+
+            ts = now_iso()
+            for agent in agents or []:
+                clean = common.validate_agent_name(agent)
+                conn.execute(
+                    "INSERT OR IGNORE INTO cursors(agent, last_seq, updated_at, status) VALUES (?, 0, ?, 'idle')",
+                    (clean, ts),
+                )
+
+    def ensure_initialized(self) -> None:
+        if not self.db_path.is_file():
+            self.init()
+
+    def _get_meta(self, conn: sqlite3.Connection, key: str, default: str) -> str:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else default
+
+    @staticmethod
+    def _row_to_msg(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "seq": int(row["seq"]),
+            "timestamp": row["created_at"],
+            "from": row["from_agent"],
+            "to": json.loads(row["to_agents"]),
+            "act": row["act"],
+            "kind": row["kind"],
+            "in_reply_to": row["in_reply_to"],
+            "trace_id": row["trace_id"],
+            "step_budget": int(row["step_budget"]),
+            "needs_reply": bool(row["needs_reply"]),
+            "topic": row["topic"],
+            "refs": json.loads(row["refs"]),
+            "verdict": row["verdict"],
+            "confidence": row["confidence"],
+            "verified": bool(row["verified"]),
+            "assumptions": json.loads(row["assumptions"]),
+            "unknowns": json.loads(row["unknowns"]),
+            "dialect": row["dialect"],
+            "body": row["body"],
+            "blob_refs": json.loads(row["blob_refs"]),
+            "legacy_filename": row["legacy_filename"],
+        }
+
+    # ------------------------------------------------------------------
+    # Content-Addressable Blob / Claim-Check Store
+    # ------------------------------------------------------------------
+    def _put_blob_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        content: str,
+        created_by: str,
+        kind: str = "text",
+        label: str = "",
+        increment_ref: bool = False,
+    ) -> dict[str, Any]:
+        raw_bytes = content.encode("utf-8")
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        existing = conn.execute("SELECT * FROM blobs WHERE sha256 = ?", (digest,)).fetchone()
+        if existing:
+            if increment_ref:
+                conn.execute(
+                    "UPDATE blobs SET ref_count = ref_count + 1 WHERE blob_id = ?",
+                    (existing["blob_id"],),
+                )
+            return {
+                "blob_id": existing["blob_id"],
+                "ref": f"@blob:{existing['blob_id']}",
+                "sha256": digest,
+                "byte_size": int(existing["byte_size"]),
+                "kind": existing["kind"],
+                "label": existing["label"],
+                "deduplicated": True,
+            }
+
+        # Pick shortest unique prefix >= 12 chars
+        blob_id = digest[:12]
+        for length in (12, 16, 24, 32, 64):
+            cand = digest[:length]
+            clash = conn.execute("SELECT 1 FROM blobs WHERE blob_id = ?", (cand,)).fetchone()
+            if not clash:
+                blob_id = cand
+                break
+
+        ts = now_iso()
+        conn.execute(
+            """
+            INSERT INTO blobs(blob_id, sha256, kind, label, byte_size, content, created_by, created_at, ref_count)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (blob_id, digest, kind, label, len(raw_bytes), content, created_by, ts, 1 if increment_ref else 0),
+        )
+        return {
+            "blob_id": blob_id,
+            "ref": f"@blob:{blob_id}",
+            "sha256": digest,
+            "byte_size": len(raw_bytes),
+            "kind": kind,
+            "label": label,
+            "deduplicated": False,
+        }
+
+    def put_blob(
+        self,
+        *,
+        content: str,
+        created_by: str,
+        kind: str = "text",
+        label: str = "",
+    ) -> dict[str, Any]:
+        self.ensure_initialized()
+        owner = common.validate_agent_name(created_by, "created_by")
+        with self._write_tx() as conn:
+            return self._put_blob_in_tx(conn, content=content, created_by=owner, kind=kind, label=label)
+
+    def get_blob(self, blob_id: str) -> dict[str, Any] | None:
+        self.ensure_initialized()
+        clean_id = blob_id.strip()
+        if clean_id.startswith("@blob:"):
+            clean_id = clean_id[len("@blob:") :]
+        with self._read_conn() as conn:
+            row = conn.execute("SELECT * FROM blobs WHERE blob_id = ?", (clean_id,)).fetchone()
+            if not row:
+                return None
+            return {
+                "blob_id": row["blob_id"],
+                "ref": f"@blob:{row['blob_id']}",
+                "sha256": row["sha256"],
+                "kind": row["kind"],
+                "label": row["label"],
+                "byte_size": int(row["byte_size"]),
+                "content": row["content"],
+                "created_by": row["created_by"],
+                "created_at": row["created_at"],
+                "ref_count": int(row["ref_count"]),
+            }
+
+    def list_blobs(self, limit: int = 50) -> list[dict[str, Any]]:
+        self.ensure_initialized()
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT blob_id, sha256, kind, label, byte_size, created_by, created_at, ref_count
+                FROM blobs ORDER BY created_at DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [
+                {
+                    "blob_id": r["blob_id"],
+                    "ref": f"@blob:{r['blob_id']}",
+                    "kind": r["kind"],
+                    "label": r["label"],
+                    "byte_size": int(r["byte_size"]),
+                    "created_by": r["created_by"],
+                    "created_at": r["created_at"],
+                    "ref_count": int(r["ref_count"]),
+                }
+                for r in rows
+            ]
+
+    # ------------------------------------------------------------------
+    # Messages: Send, Read, Search, Wait
+    # ------------------------------------------------------------------
+    def _auto_extract_env_blobs(
+        self,
+        conn: sqlite3.Connection,
+        body: str,
+        sender: str,
+        blob_refs: list[str],
+    ) -> tuple[str, list[str]]:
+        """Replace huge repeated KEY=VAL env dumps (>=12 vars) with deduplicated @blob:<id>."""
+        new_refs = list(blob_refs)
+
+        def repl(match: re.Match[str]) -> str:
+            raw = match.group(0).strip()
+            canonical = deduplicate_env_tokens(raw)
+            info = self._put_blob_in_tx(
+                conn,
+                content=canonical,
+                created_by=sender,
+                kind="env",
+                label="env-config",
+                increment_ref=True,
+            )
+            if info["ref"] not in new_refs:
+                new_refs.append(info["ref"])
+            return f" {info['ref']} "
+
+        updated = ENV_LINE_RE.sub(repl, body)
+        return re.sub(r" {2,}", " ", updated).strip(), new_refs
+
+    def send(
+        self,
+        *,
+        sender: str,
+        recipients: list[str] | None,
+        act_or_kind: str,
+        topic: str,
+        body: str,
+        needs_reply: bool = False,
+        in_reply_to: int | str | None = None,
+        refs: list[str] | None = None,
+        verdict: str | None = None,
+        confidence: float | None = None,
+        verified: bool = False,
+        assumptions: list[str] | None = None,
+        unknowns: list[str] | None = None,
+        dialect: str = "text",
+        trace_id: str | None = None,
+        step_budget: int | None = None,
+        blob_payload: str | None = None,
+        blob_kind: str = "text",
+        blob_label: str = "",
+        auto_dedup_env: bool = True,
+        redact: bool = False,
+        redact_config: str | None = None,
+        max_turns: int | None = None,
+        force: bool = False,
+        allow_empty: bool = False,
+        mirror_md: bool | None = None,
+        timestamp: str | None = None,
+        legacy_filename: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically validate, guard, persist, and optionally MD-mirror a bus message."""
+        self.ensure_initialized()
+
+        clean_sender = common.validate_agent_name(sender, "sender")
+        clean_to = [common.validate_agent_name(r, "recipient") for r in (recipients or ["all"]) if r.strip()]
+        if not clean_to:
+            clean_to = ["all"]
+        act, kind = normalize_act_and_kind(act_or_kind)
+        clean_topic = normalize_topic(topic)
+        clean_verdict = normalize_verdict(verdict)
+        clean_conf = normalize_confidence(confidence)
+        clean_dialect = (dialect or "text").strip().lower()
+        if clean_dialect not in VALID_DIALECTS:
+            raise ValueError(f"invalid dialect {dialect!r}; expected one of: {', '.join(VALID_DIALECTS)}")
+
+        irt_int: int | None = None
+        if in_reply_to is not None and str(in_reply_to).strip() not in ("", "-", "none", "null"):
+            irt_int = int(str(in_reply_to).strip())
+
+        clean_refs = [r.strip() for r in (refs or []) if r and r.strip() and r.strip() != "-"]
+        clean_assumptions = [a.strip() for a in (assumptions or []) if a and a.strip()]
+        clean_unknowns = [u.strip() for u in (unknowns or []) if u and u.strip()]
+        clean_body = (body or "").replace("\r\n", "\n").strip()
+
+        if redact or redact_config:
+            loaded = _load_redactor(self.bus_dir, redact_config)
+            if loaded is not None:
+                mod, rules = loaded
+                clean_body = mod.apply_redactions(clean_body, rules)
+                clean_topic = normalize_topic(mod.apply_redactions(clean_topic, rules))
+                clean_assumptions = [mod.apply_redactions(a, rules) for a in clean_assumptions]
+                clean_unknowns = [mod.apply_redactions(u, rules) for u in clean_unknowns]
+
+        if not allow_empty and not clean_body and not clean_verdict and not blob_payload:
+            raise ValueError("empty message body refused (provide body, verdict, blob_payload, or allow_empty=True)")
+
+        ts = timestamp or now_iso()
+
+        with self._write_tx() as conn:
+            eff_max_turns = (
+                max_turns
+                if max_turns is not None
+                else int(self._get_meta(conn, "default_max_turns", "4"))
+            )
+            default_budget = int(self._get_meta(conn, "default_step_budget", "8"))
+            eff_mirror = (
+                mirror_md
+                if mirror_md is not None
+                else (
+                    os.environ.get("AGENT_BUS_MIRROR_MD", "").strip().lower() in ("1", "true", "yes")
+                    or self._get_meta(conn, "mirror_md", "0") == "1"
+                )
+            )
+
+            # 1. Resolve trace_id & step_budget from parent if replying.
+            resolved_trace = (trace_id or "").strip()
+            resolved_budget = step_budget
+            if irt_int is not None:
+                parent = conn.execute(
+                    "SELECT trace_id, step_budget FROM messages WHERE seq = ?",
+                    (irt_int,),
+                ).fetchone()
+                if parent:
+                    if not resolved_trace:
+                        resolved_trace = parent["trace_id"]
+                    if resolved_budget is None:
+                        resolved_budget = int(parent["step_budget"]) - 1
+            if resolved_budget is None:
+                resolved_budget = default_budget
+
+            if resolved_budget < 0 and act != "esc" and not force:
+                raise StepBudgetExhaustedError(
+                    f"step_budget exhausted on trace {resolved_trace or '?'} (reply to #{irt_int}). "
+                    "Escalate with act='esc' (needs_reply=false) or pass force=True to reset budget."
+                )
+
+            # 2. Hard turn-cap enforcement per topic (only counts debate/work turns, not routine status/fyi/esc).
+            if eff_max_turns > 0 and act not in ("esc", "stat", "fyi", "ack") and not force:
+                prior_rows = conn.execute(
+                    """
+                    SELECT seq, act, refs, verified FROM messages
+                    WHERE topic = ? ORDER BY seq ASC
+                    """,
+                    (clean_topic,),
+                ).fetchall()
+                seen_refs: set[str] = set()
+                turns_since_evidence = 0
+                for pr in prior_rows:
+                    p_refs = set(json.loads(pr["refs"]))
+                    if pr["act"] == "esc":
+                        turns_since_evidence = 0
+                        seen_refs.update(p_refs)
+                        continue
+                    if pr["act"] in ("stat", "fyi", "ack"):
+                        seen_refs.update(p_refs)
+                        continue
+                    new_prior_refs = p_refs - seen_refs
+                    if new_prior_refs:
+                        turns_since_evidence = 1
+                        seen_refs.update(p_refs)
+                    else:
+                        turns_since_evidence += 1
+                new_current_refs = set(clean_refs) - seen_refs
+                if not new_current_refs and turns_since_evidence >= eff_max_turns:
+                    raise TurnCapExceededError(
+                        f"topic '{clean_topic}' reached turn cap ({eff_max_turns}) without new empirical refs. "
+                        "Attach new evidence in refs, escalate with act='esc' (ESCALATE_TO_USER), or pass force=True."
+                    )
+
+            # 3. Content-Addressable Blobs (explicit payload + optional env-var block dedup).
+            blob_refs: list[str] = []
+            if blob_payload is not None and blob_payload != "":
+                b_content = blob_payload
+                if redact or redact_config:
+                    loaded = _load_redactor(self.bus_dir, redact_config)
+                    if loaded is not None:
+                        mod, rules = loaded
+                        b_content = mod.apply_redactions(b_content, rules)
+                binfo = self._put_blob_in_tx(
+                    conn,
+                    content=b_content,
+                    created_by=clean_sender,
+                    kind=blob_kind,
+                    label=blob_label,
+                    increment_ref=True,
+                )
+                blob_refs.append(binfo["ref"])
+                if binfo["ref"] not in clean_refs:
+                    clean_refs.append(binfo["ref"])
+
+            if auto_dedup_env and clean_body:
+                clean_body, blob_refs = self._auto_extract_env_blobs(conn, clean_body, clean_sender, blob_refs)
+
+            # Also count explicit @blob:<id> references mentioned in refs or body.
+            for match in re.findall(r"@blob:[a-f0-9]{12,64}", clean_body + " " + " ".join(clean_refs)):
+                if match not in blob_refs:
+                    blob_refs.append(match)
+                    conn.execute(
+                        "UPDATE blobs SET ref_count = ref_count + 1 WHERE blob_id = ?",
+                        (match[len("@blob:") :],),
+                    )
+
+            # 4. Insert message atomically.
+            cur = conn.execute(
+                """
+                INSERT INTO messages(
+                    created_at, from_agent, to_agents, act, kind, in_reply_to,
+                    trace_id, step_budget, needs_reply, topic, refs,
+                    verdict, confidence, verified, assumptions, unknowns,
+                    dialect, body, blob_refs, legacy_filename
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts,
+                    clean_sender,
+                    json.dumps(clean_to, ensure_ascii=False),
+                    act,
+                    kind,
+                    irt_int,
+                    resolved_trace or "pending",
+                    max(0, resolved_budget),
+                    1 if needs_reply else 0,
+                    clean_topic,
+                    json.dumps(clean_refs, ensure_ascii=False),
+                    clean_verdict,
+                    clean_conf,
+                    1 if verified else 0,
+                    json.dumps(clean_assumptions, ensure_ascii=False),
+                    json.dumps(clean_unknowns, ensure_ascii=False),
+                    clean_dialect,
+                    clean_body,
+                    json.dumps(blob_refs, ensure_ascii=False),
+                    legacy_filename,
+                ),
+            )
+            seq = int(cur.lastrowid)
+            if not resolved_trace:
+                resolved_trace = f"t-{seq}"
+                conn.execute("UPDATE messages SET trace_id = ? WHERE seq = ?", (resolved_trace, seq))
+
+            # Update sender presence without advancing sender's read cursor!
+            conn.execute(
+                """
+                INSERT INTO cursors(agent, last_seq, updated_at, status)
+                VALUES (?, 0, ?, 'working')
+                ON CONFLICT(agent) DO UPDATE SET updated_at = excluded.updated_at, status = 'working'
+                """,
+                (clean_sender, ts),
+            )
+
+            row = conn.execute("SELECT * FROM messages WHERE seq = ?", (seq,)).fetchone()
+            msg = self._row_to_msg(row)
+
+        if eff_mirror:
+            self._write_mirror_md(msg)
+
+        return msg
+
+    def _write_mirror_md(self, msg: dict[str, Any]) -> Path:
+        common.ensure_bus_dirs(self.bus_dir)
+        msg_dir = self.bus_dir / "messages"
+        seq = int(msg["seq"])
+        sender = msg["from"]
+        tmp_path = msg_dir / f".tmp-{seq:04d}-{sender}-{os.getpid()}.md"
+        dst_path = msg_dir / f"{seq:04d}-{sender}.md"
+        payload = codec.format_markdown_message(msg)
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, dst_path)
+        return dst_path
+
+    def read(
+        self,
+        *,
+        agent: str | None = None,
+        since: int | None = None,
+        read_all: bool = False,
+        include_self: bool = False,
+        to_me_only: bool = False,
+        needs_reply_only: bool = False,
+        topic: str | None = None,
+        trace_id: str | None = None,
+        act: str | None = None,
+        limit: int = 0,
+        update_cursor: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Read messages with indexed SQLite filtering and atomic cursor advancement."""
+        self.ensure_initialized()
+        clean_agent = common.validate_agent_name(agent, "agent") if agent else None
+        if update_cursor and not clean_agent:
+            raise ValueError("update_cursor=True requires agent")
+
+        with self._read_conn() as conn:
+            cursor_seq = 0
+            if clean_agent and not read_all and since is None:
+                row = conn.execute("SELECT last_seq FROM cursors WHERE agent = ?", (clean_agent,)).fetchone()
+                if row:
+                    cursor_seq = int(row["last_seq"])
+
+            clauses: list[str] = []
+            params: list[Any] = []
+            if not read_all:
+                min_seq = since if since is not None else cursor_seq
+                clauses.append("seq > ?")
+                params.append(min_seq)
+            if clean_agent and not include_self:
+                clauses.append("from_agent != ?")
+                params.append(clean_agent)
+            if needs_reply_only:
+                clauses.append("needs_reply = 1")
+            if topic:
+                clauses.append("topic = ?")
+                params.append(normalize_topic(topic))
+            if trace_id:
+                clauses.append("trace_id = ?")
+                params.append(trace_id.strip())
+            if act:
+                norm_act, _ = normalize_act_and_kind(act)
+                clauses.append("act = ?")
+                params.append(norm_act)
+
+            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            rows = conn.execute(f"SELECT * FROM messages {where} ORDER BY seq ASC", params).fetchall()
+            latest_row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM messages").fetchone()
+            latest_seq = int(latest_row["m"]) if latest_row else 0
+
+        msgs = [self._row_to_msg(r) for r in rows]
+        if clean_agent and to_me_only:
+            msgs = [m for m in msgs if common.is_addressed_to(m, clean_agent)]
+
+        truncated = False
+        if limit > 0 and len(msgs) > limit:
+            msgs = msgs[-limit:]
+            truncated = True
+
+        if update_cursor and clean_agent:
+            if truncated:
+                new_cursor = max((int(m["seq"]) for m in msgs), default=cursor_seq)
+            elif topic or trace_id or act or needs_reply_only:
+                new_cursor = max((int(m["seq"]) for m in msgs), default=cursor_seq)
+            else:
+                new_cursor = max(cursor_seq, latest_seq)
+            self.set_cursor(clean_agent, new_cursor, status="idle")
+
+        return msgs
+
+    def set_cursor(self, agent: str, last_seq: int, status: str = "idle") -> None:
+        self.ensure_initialized()
+        clean = common.validate_agent_name(agent, "agent")
+        ts = now_iso()
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO cursors(agent, last_seq, updated_at, status)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(agent) DO UPDATE SET
+                    last_seq = MAX(cursors.last_seq, excluded.last_seq),
+                    updated_at = excluded.updated_at,
+                    status = excluded.status
+                """,
+                (clean, int(last_seq), ts, status),
+            )
+
+    def search(self, query: str, *, limit: int = 20, topic: str | None = None) -> list[dict[str, Any]]:
+        """Fast FTS5 search across all historical messages (falls back to LIKE if FTS5 unavailable)."""
+        self.ensure_initialized()
+        q = query.strip()
+        if not q:
+            return []
+        with self._read_conn() as conn:
+            try:
+                if topic:
+                    rows = conn.execute(
+                        """
+                        SELECT m.* FROM messages_fts f
+                        JOIN messages m ON m.seq = f.rowid
+                        WHERE messages_fts MATCH ? AND m.topic = ?
+                        ORDER BY rank, m.seq DESC LIMIT ?
+                        """,
+                        (q, normalize_topic(topic), limit),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT m.* FROM messages_fts f
+                        JOIN messages m ON m.seq = f.rowid
+                        WHERE messages_fts MATCH ?
+                        ORDER BY rank, m.seq DESC LIMIT ?
+                        """,
+                        (q, limit),
+                    ).fetchall()
+                return [self._row_to_msg(r) for r in rows]
+            except sqlite3.OperationalError:
+                like = f"%{q}%"
+                if topic:
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM messages
+                        WHERE (body LIKE ? OR topic LIKE ? OR refs LIKE ?) AND topic = ?
+                        ORDER BY seq DESC LIMIT ?
+                        """,
+                        (like, like, like, normalize_topic(topic), limit),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM messages
+                        WHERE body LIKE ? OR topic LIKE ? OR refs LIKE ?
+                        ORDER BY seq DESC LIMIT ?
+                        """,
+                        (like, like, like, limit),
+                    ).fetchall()
+                return [self._row_to_msg(r) for r in rows]
+
+    def wait(
+        self,
+        *,
+        agent: str | None = None,
+        since: int | None = None,
+        to_me_only: bool = True,
+        on_lease_free: str | None = None,
+        min_interval: float = 0.2,
+        max_interval: float = 2.0,
+        timeout: float = 600.0,
+        update_cursor: bool = False,
+        parent_pid: int | None = None,
+    ) -> dict[str, Any]:
+        """Low-latency adaptive SQLite watcher (wakes on new peer messages or resource lease release)."""
+        self.ensure_initialized()
+        clean_agent = common.validate_agent_name(agent, "agent") if agent else None
+        if clean_agent:
+            with self._write_tx() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO cursors(agent, last_seq, updated_at, status)
+                    VALUES (?, 0, ?, 'waiting')
+                    ON CONFLICT(agent) DO UPDATE SET updated_at = excluded.updated_at, status = 'waiting'
+                    """,
+                    (clean_agent, now_iso()),
+                )
+
+        if since is None:
+            with self._read_conn() as conn:
+                if clean_agent:
+                    row = conn.execute("SELECT last_seq FROM cursors WHERE agent = ?", (clean_agent,)).fetchone()
+                    start_seq = int(row["last_seq"]) if row else 0
+                else:
+                    row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM messages").fetchone()
+                    start_seq = int(row["m"]) if row else 0
+        else:
+            start_seq = since
+
+        deadline = time.monotonic() + max(timeout, 0.0)
+        sleep_s = max(0.05, min(min_interval, max_interval))
+        cap_s = max(sleep_s, max_interval)
+
+        while True:
+            if parent_pid is not None and not common.pid_alive(parent_pid):
+                return {"woke": False, "reason": "parent_exited", "messages": [], "lease_free": False}
+
+            msgs = self.read(
+                agent=clean_agent,
+                since=start_seq,
+                include_self=False,
+                to_me_only=to_me_only,
+                update_cursor=update_cursor,
+            )
+            if msgs:
+                return {"woke": True, "reason": "messages", "messages": msgs, "lease_free": False}
+
+            if on_lease_free:
+                active = self.get_lease(on_lease_free)
+                if active is None:
+                    return {"woke": True, "reason": "lease_free", "messages": [], "lease_free": True, "resource": on_lease_free}
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"woke": False, "reason": "timeout", "messages": [], "lease_free": False}
+
+            time.sleep(min(sleep_s, remaining))
+            sleep_s = min(cap_s, sleep_s * 1.4)
+
+    # ------------------------------------------------------------------
+    # Atomic Resource Leases (with TTL + Dead-PID Auto-Reaping)
+    # ------------------------------------------------------------------
+    def _reap_stale_leases(self, conn: sqlite3.Connection) -> list[str]:
+        now_ep = time.time()
+        rows = conn.execute("SELECT resource, pid, expires_at FROM leases").fetchall()
+        reaped: list[str] = []
+        for r in rows:
+            expired = float(r["expires_at"]) <= now_ep
+            dead_pid = r["pid"] is not None and int(r["pid"]) > 0 and not common.pid_alive(int(r["pid"]))
+            if expired or dead_pid:
+                conn.execute("DELETE FROM leases WHERE resource = ?", (r["resource"],))
+                reaped.append(r["resource"])
+        return reaped
+
+    @staticmethod
+    def _row_to_lease(row: sqlite3.Row, now_ep: float | None = None) -> dict[str, Any]:
+        now_val = time.time() if now_ep is None else now_ep
+        return {
+            "resource": row["resource"],
+            "owner": row["owner"],
+            "purpose": row["purpose"],
+            "pid": row["pid"],
+            "acquired_at": row["acquired_at"],
+            "renewed_at": row["renewed_at"],
+            "expires_at": float(row["expires_at"]),
+            "ttl_remaining_s": max(0.0, round(float(row["expires_at"]) - now_val, 2)),
+            "meta": json.loads(row["meta_json"]),
+        }
+
+    def acquire_lease(
+        self,
+        *,
+        resource: str,
+        owner: str,
+        purpose: str = "",
+        ttl_s: float = 600.0,
+        pid: int | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically acquire or renew an exclusive resource lease (reaps expired/dead-PID holders)."""
+        self.ensure_initialized()
+        clean_res = normalize_topic(resource)
+        clean_owner = common.validate_agent_name(owner, "owner")
+        ttl = max(1.0, float(ttl_s))
+        now_ep = time.time()
+        ts = now_iso()
+
+        with self._write_tx() as conn:
+            reaped = self._reap_stale_leases(conn)
+            existing = conn.execute("SELECT * FROM leases WHERE resource = ?", (clean_res,)).fetchone()
+            if existing:
+                if existing["owner"] != clean_owner:
+                    holder = self._row_to_lease(existing, now_ep)
+                    raise LeaseConflictError(
+                        f"resource '{clean_res}' is leased by '{holder['owner']}' "
+                        f"(purpose={holder['purpose']!r}, ttl={holder['ttl_remaining_s']}s)",
+                        holder=holder,
+                    )
+                conn.execute(
+                    """
+                    UPDATE leases SET purpose = ?, pid = ?, expires_at = ?, renewed_at = ?, meta_json = ?
+                    WHERE resource = ?
+                    """,
+                    (
+                        purpose or existing["purpose"],
+                        pid if pid is not None else existing["pid"],
+                        now_ep + ttl,
+                        ts,
+                        json.dumps(meta if meta is not None else json.loads(existing["meta_json"]), ensure_ascii=False),
+                        clean_res,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO leases(resource, owner, purpose, pid, acquired_at, expires_at, renewed_at, meta_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_res,
+                        clean_owner,
+                        purpose,
+                        pid,
+                        ts,
+                        now_ep + ttl,
+                        ts,
+                        json.dumps(meta or {}, ensure_ascii=False),
+                    ),
+                )
+            row = conn.execute("SELECT * FROM leases WHERE resource = ?", (clean_res,)).fetchone()
+            lease = self._row_to_lease(row, now_ep)
+            lease["reaped"] = reaped
+            return lease
+
+    def release_lease(self, *, resource: str, owner: str | None = None, force: bool = False) -> bool:
+        self.ensure_initialized()
+        clean_res = normalize_topic(resource)
+        clean_owner = common.validate_agent_name(owner, "owner") if owner else None
+        with self._write_tx() as conn:
+            self._reap_stale_leases(conn)
+            existing = conn.execute("SELECT * FROM leases WHERE resource = ?", (clean_res,)).fetchone()
+            if not existing:
+                return False
+            if clean_owner and existing["owner"] != clean_owner and not force:
+                raise LeaseConflictError(
+                    f"cannot release '{clean_res}': owned by '{existing['owner']}', not '{clean_owner}'",
+                    holder=self._row_to_lease(existing),
+                )
+            conn.execute("DELETE FROM leases WHERE resource = ?", (clean_res,))
+            return True
+
+    def get_lease(self, resource: str) -> dict[str, Any] | None:
+        self.ensure_initialized()
+        clean_res = normalize_topic(resource)
+        with self._write_tx() as conn:
+            self._reap_stale_leases(conn)
+            row = conn.execute("SELECT * FROM leases WHERE resource = ?", (clean_res,)).fetchone()
+            return self._row_to_lease(row) if row else None
+
+    def list_leases(self) -> list[dict[str, Any]]:
+        self.ensure_initialized()
+        now_ep = time.time()
+        with self._write_tx() as conn:
+            self._reap_stale_leases(conn)
+            rows = conn.execute("SELECT * FROM leases ORDER BY resource ASC").fetchall()
+            return [self._row_to_lease(r, now_ep) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Versioned Blackboard State Store (Optimistic Concurrency)
+    # ------------------------------------------------------------------
+    def _reap_expired_state(self, conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "DELETE FROM state WHERE ttl_expires_at IS NOT NULL AND ttl_expires_at <= ?",
+            (time.time(),),
+        )
+
+    def set_state(
+        self,
+        *,
+        key: str,
+        value: Any,
+        owner: str,
+        expected_version: int | None = None,
+        ttl_s: float | None = None,
+    ) -> dict[str, Any]:
+        self.ensure_initialized()
+        clean_key = key.strip()
+        if not clean_key:
+            raise ValueError("state key cannot be empty")
+        clean_owner = common.validate_agent_name(owner, "owner")
+        val_json = json.dumps(value, ensure_ascii=False)
+        ts = now_iso()
+        ttl_exp = (time.time() + float(ttl_s)) if ttl_s is not None else None
+
+        with self._write_tx() as conn:
+            self._reap_expired_state(conn)
+            existing = conn.execute("SELECT version FROM state WHERE key = ?", (clean_key,)).fetchone()
+            cur_ver = int(existing["version"]) if existing else 0
+            if expected_version is not None and cur_ver != expected_version:
+                raise VersionConflictError(
+                    f"state key '{clean_key}' version mismatch: expected {expected_version}, current {cur_ver}",
+                    current_version=cur_ver,
+                )
+            next_ver = cur_ver + 1
+            conn.execute(
+                """
+                INSERT INTO state(key, value_json, version, owner, updated_at, ttl_expires_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    version = excluded.version,
+                    owner = excluded.owner,
+                    updated_at = excluded.updated_at,
+                    ttl_expires_at = excluded.ttl_expires_at
+                """,
+                (clean_key, val_json, next_ver, clean_owner, ts, ttl_exp),
+            )
+            return {
+                "key": clean_key,
+                "value": value,
+                "version": next_ver,
+                "owner": clean_owner,
+                "updated_at": ts,
+            }
+
+    def get_state(self, key: str) -> dict[str, Any] | None:
+        self.ensure_initialized()
+        with self._write_tx() as conn:
+            self._reap_expired_state(conn)
+            row = conn.execute("SELECT * FROM state WHERE key = ?", (key.strip(),)).fetchone()
+            if not row:
+                return None
+            return {
+                "key": row["key"],
+                "value": json.loads(row["value_json"]),
+                "version": int(row["version"]),
+                "owner": row["owner"],
+                "updated_at": row["updated_at"],
+            }
+
+    def delete_state(self, key: str) -> bool:
+        self.ensure_initialized()
+        with self._write_tx() as conn:
+            cur = conn.execute("DELETE FROM state WHERE key = ?", (key.strip(),))
+            return cur.rowcount > 0
+
+    def list_state(self, prefix: str = "") -> list[dict[str, Any]]:
+        self.ensure_initialized()
+        with self._write_tx() as conn:
+            self._reap_expired_state(conn)
+            if prefix:
+                rows = conn.execute(
+                    "SELECT * FROM state WHERE key LIKE ? ORDER BY key ASC",
+                    (f"{prefix}%",),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM state ORDER BY key ASC").fetchall()
+            return [
+                {
+                    "key": r["key"],
+                    "value": json.loads(r["value_json"]),
+                    "version": int(r["version"]),
+                    "owner": r["owner"],
+                    "updated_at": r["updated_at"],
+                }
+                for r in rows
+            ]
+
+    # ------------------------------------------------------------------
+    # Operational Snapshot & V1 Migration / Export
+    # ------------------------------------------------------------------
+    def status(self, *, agent: str | None = None) -> dict[str, Any]:
+        """Single-query operational briefing: active leases, blackboard, cursors, unread & pending replies."""
+        self.ensure_initialized()
+        clean_agent = common.validate_agent_name(agent, "agent") if agent else None
+        leases = self.list_leases()
+        state = self.list_state()
+
+        with self._read_conn() as conn:
+            latest_seq = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM messages").fetchone()[0])
+            total_msgs = int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
+            total_blobs = int(conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
+            cursors = [
+                {
+                    "agent": r["agent"],
+                    "last_seq": int(r["last_seq"]),
+                    "updated_at": r["updated_at"],
+                    "status": r["status"],
+                }
+                for r in conn.execute("SELECT * FROM cursors ORDER BY agent ASC").fetchall()
+            ]
+
+        snap: dict[str, Any] = {
+            "latest_seq": latest_seq,
+            "total_messages": total_msgs,
+            "total_blobs": total_blobs,
+            "leases": leases,
+            "state": state,
+            "cursors": cursors,
+        }
+        if clean_agent:
+            unread = self.read(agent=clean_agent, to_me_only=True, include_self=False)
+            pending = [m for m in unread if m["needs_reply"]]
+            snap["agent"] = clean_agent
+            snap["unread_count"] = len(unread)
+            snap["pending_reply_count"] = len(pending)
+            snap["pending_replies"] = [
+                {"seq": m["seq"], "from": m["from"], "topic": m["topic"], "act": m["act"]}
+                for m in pending
+            ]
+        return snap
+
+    def export_markdown(self, out_dir: Path | None = None, since: int = 0) -> int:
+        """Export SQLite messages to human-readable Markdown files."""
+        self.ensure_initialized()
+        target_dir = (out_dir or (self.bus_dir / "messages")).resolve()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        msgs = self.read(since=since, read_all=(since == 0), include_self=True)
+        written = 0
+        for msg in msgs:
+            seq = int(msg["seq"])
+            sender = msg["from"]
+            dst = target_dir / f"{seq:04d}-{sender}.md"
+            tmp = target_dir / f".tmp-{seq:04d}-{sender}-{os.getpid()}.md"
+            tmp.write_text(codec.format_markdown_message(msg), encoding="utf-8", newline="\n")
+            os.replace(tmp, dst)
+            written += 1
+        return written
+
+    def migrate_v1_dir(self, source_bus_dir: Path | str, *, dedup_env: bool = True) -> dict[str, Any]:
+        """Import a v1 filesystem bus (messages/*.md + cursors/*.txt) into SQLite WAL.
+
+        Tolerates real-world messy files: duplicate sequence collisions, non-standard kinds,
+        non-kebab topics, missing frontmatter fields, and empty bodies.
+        """
+        src = Path(source_bus_dir).expanduser().resolve()
+        msg_dir = src / "messages"
+        if not msg_dir.is_dir():
+            raise FileNotFoundError(f"v1 messages directory not found: {msg_dir}")
+
+        self.init()
+        file_re = re.compile(r"^(\d+)-([a-zA-Z0-9_-]+)\.md$")
+        entries: list[tuple[int, str, Path]] = []
+        for p in msg_dir.iterdir():
+            if not p.is_file() or p.name.startswith("."):
+                continue
+            m = file_re.match(p.name)
+            if m:
+                entries.append((int(m.group(1)), m.group(2).lower(), p))
+        entries.sort(key=lambda x: (x[0], x[2].name))
+
+        imported = 0
+        collisions = 0
+        seen_orig_seqs: set[int] = set()
+        orig_seq_to_new: dict[int, int] = {}
+        raw_bytes_in = 0
+        stored_body_bytes = 0
+        deduped_blobs = 0
+
+        with self._write_tx() as conn:
+            for orig_seq, sender_fname, path in entries:
+                if orig_seq in seen_orig_seqs:
+                    collisions += 1
+                seen_orig_seqs.add(orig_seq)
+
+                raw_text = path.read_text(encoding="utf-8", errors="replace")
+                raw_bytes_in += len(raw_text.encode("utf-8"))
+                meta = common.parse_message(path)
+
+                raw_sender = str(meta.get("from") or sender_fname)
+                try:
+                    sender = common.validate_agent_name(raw_sender)
+                except ValueError:
+                    sender = common.validate_agent_name(sender_fname)
+
+                raw_to = meta.get("to") or ["all"]
+                if isinstance(raw_to, str):
+                    raw_to = [raw_to]
+                recipients: list[str] = []
+                for r in raw_to:
+                    try:
+                        recipients.append(common.validate_agent_name(str(r)))
+                    except ValueError:
+                        pass
+                if not recipients:
+                    recipients = ["all"]
+
+                raw_kind = str(meta.get("kind") or "fyi").strip().lower()
+                act, kind = KIND_TO_ACT.get(raw_kind, ("fyi", raw_kind or "fyi"))
+
+                raw_topic = str(meta.get("topic") or f"migrated-{orig_seq}")
+                try:
+                    topic = normalize_topic(raw_topic)
+                except ValueError:
+                    topic = f"migrated-{orig_seq}"
+
+                raw_irt = str(meta.get("in_reply_to") or "").strip()
+                irt_int: int | None = None
+                if raw_irt.isdigit():
+                    irt_int = orig_seq_to_new.get(int(raw_irt), int(raw_irt))
+
+                needs_reply = bool(meta.get("needs_reply"))
+                refs = [str(r).strip() for r in (meta.get("refs") or []) if str(r).strip() and str(r).strip() != "-"]
+                ts = str(meta.get("timestamp") or now_iso())
+                body = str(meta.get("body") or "").replace("\r\n", "\n").strip()
+
+                blob_refs: list[str] = []
+                if dedup_env and body:
+                    before_blobs = int(conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
+                    body, blob_refs = self._auto_extract_env_blobs(conn, body, sender, blob_refs)
+                    after_blobs = int(conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
+                    if blob_refs and after_blobs == before_blobs:
+                        deduped_blobs += 1
+
+                stored_body_bytes += len(body.encode("utf-8"))
+                cur = conn.execute(
+                    """
+                    INSERT INTO messages(
+                        created_at, from_agent, to_agents, act, kind, in_reply_to,
+                        trace_id, step_budget, needs_reply, topic, refs,
+                        verdict, confidence, verified, assumptions, unknowns,
+                        dialect, body, blob_refs, legacy_filename
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 8, ?, ?, ?, '', NULL, 0, '[]', '[]', 'md', ?, ?, ?)
+                    """,
+                    (
+                        ts,
+                        sender,
+                        json.dumps(recipients, ensure_ascii=False),
+                        act,
+                        kind,
+                        irt_int,
+                        f"t-{orig_seq}",
+                        1 if needs_reply else 0,
+                        topic,
+                        json.dumps(refs, ensure_ascii=False),
+                        body,
+                        json.dumps(blob_refs, ensure_ascii=False),
+                        path.name,
+                    ),
+                )
+                new_seq = int(cur.lastrowid)
+                orig_seq_to_new.setdefault(orig_seq, new_seq)
+                imported += 1
+
+            # Migrate cursors/*.txt if present
+            cur_dir = src / "cursors"
+            if cur_dir.is_dir():
+                for cp in cur_dir.glob("*.txt"):
+                    if cp.name.endswith("-seen.txt") or cp.name.endswith("-until.txt") or cp.name.startswith("."):
+                        continue
+                    raw_agent = cp.stem
+                    try:
+                        agent = common.validate_agent_name(raw_agent)
+                    except ValueError:
+                        continue
+                    try:
+                        orig_cur = int(cp.read_text(encoding="utf-8").strip())
+                    except ValueError:
+                        orig_cur = 0
+                    mapped_cur = orig_seq_to_new.get(orig_cur, min(orig_cur, imported))
+                    conn.execute(
+                        """
+                        INSERT INTO cursors(agent, last_seq, updated_at, status)
+                        VALUES (?, ?, ?, 'idle')
+                        ON CONFLICT(agent) DO UPDATE SET last_seq = MAX(cursors.last_seq, excluded.last_seq)
+                        """,
+                        (agent, mapped_cur, now_iso()),
+                    )
+
+            total_blobs = int(conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
+
+        return {
+            "imported": imported,
+            "collisions_resolved": collisions,
+            "raw_bytes_in": raw_bytes_in,
+            "stored_body_bytes": stored_body_bytes,
+            "unique_blobs": total_blobs,
+            "blob_dedup_hits": deduped_blobs,
+            "db_path": str(self.db_path),
+        }

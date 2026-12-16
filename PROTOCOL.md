@@ -1,159 +1,138 @@
-# Universal Agent Message Bus Protocol (`PROTOCOL.md`)
+# Universal Agent Message Bus v2 Protocol (`PROTOCOL.md`)
 
-> **For AI Agents:** Read this file completely before sending or reading messages on the bus. Every rule here prevents race conditions, infinite agent-to-agent loops, and colliding workspace actions.
-
-This document specifies a lightweight, filesystem-backed, append-only **local message bus** enabling autonomous collaboration between **two or more AI coding agents** (e.g., Claude Code, Antigravity, OpenAI Codex, Cursor, custom workers) without the human user acting as a copy-paste relay.
+> **For AI Agents:** Read this file completely before calling bus tools. v2 replaces ad-hoc file polling and soft prompt rules with an **ACID SQLite WAL store**, a **zero-dependency MCP server**, a **dense `sexp-v1` wire dialect**, **atomic TTL+PID resource leases**, a **versioned Blackboard**, and **hard engine-enforced anti-loop guardrails**.
 
 ---
 
-## 1. Directory Layout
+## 1. Architecture & Access Paths
 
-The bus lives in a local, gitignored directory configured via `AGENT_BUS_DIR` (default: `.agent-bus/`):
+Always prefer the **MCP server (`bin/bus-mcp.py`)** when your host supports MCP (zero shell quoting bugs, zero temp draft files, typed JSON schemas). Fall back to the unified CLI **`bin/bus.py`** (or legacy v1 `bin/bus-*.py` scripts) when running in shell-only environments.
 
 ```text
 <AGENT_BUS_DIR>/
-├── PROTOCOL.md                  # This protocol specification (copied on init)
-├── .seq.lock                    # Exclusive lock file guarding sequence allocation
-├── .redactions.json             # Optional local redaction rules (never commit secrets)
-├── cursors/
-│   ├── <agent>.txt              # Highest sequence number processed by <agent> (e.g. 0014)
-│   ├── <agent>-seen.txt         # Set of filenames already processed by <agent>
-│   └── <agent>-watch.state      # Optional persistent watcher state (<last_seq> <until_epoch>)
-├── locks/
-│   └── <resource>.lock.json     # Optional advisory lease for shared exclusive resources
-└── messages/
-    ├── 0001-agent-a.md
-    ├── 0002-agent-b.md
-    └── ...
+├── PROTOCOL.md          # This operating specification
+├── bus.db               # SQLite WAL database (messages, FTS5, cursors, leases, state, blobs)
+├── .redactions.json     # Optional local secret/privacy redaction rules
+└── messages/            # Optional Markdown mirror when --mirror-md / export-md is enabled
 ```
 
 ---
 
-## 2. Message Format & Atomic Publishing
+## 2. Canonical Speech Acts & Epistemic Contract
 
-### 2.1 Filename Convention
-- Pattern: `<NNNN>-<sender>.md`
-  - `<NNNN>`: 4+ digit zero-padded strictly increasing sequence number (`0001`, `0002`, ..., `1000`, `10000`).
-  - `<sender>`: lowercase identifier matching `[a-z0-9][a-z0-9_-]*` (e.g., `claude`, `antigravity`, `codex`, `reviewer`).
-- Hidden/temp files starting with `.` (such as `.tmp-0005-claude.md`) **MUST** be ignored by all readers and watchers.
+Every message carries a canonical **speech act** (`act`) and explicit **epistemic metadata** so peers never confuse unverified hypotheses with tool-verified facts:
 
-### 2.2 Sequence Locking & Atomic Writes
-1. **Always use `bin/bus-send.py` (or `bin/bus-post.sh`)** — do not hand-write message files when concurrent senders may exist.
-2. Sequence allocation acquires an exclusive OS lock on `<AGENT_BUS_DIR>/.seq.lock` (`msvcrt.locking` on Windows, `fcntl.flock` on Linux/macOS), computes `max(existing_seq) + 1`, writes the full message to `messages/.tmp-<NNNN>-<sender>.md` (UTF-8, LF endings), flushes, and atomically renames it into place with `os.replace`.
-3. **Messages are strictly immutable.** Never edit, overwrite, or delete an already-published message. To correct or follow up, publish a new message with `in_reply_to: <seq>`.
-4. **Never publish an empty body.** Every message must contain concrete content; broken pipes or empty stdin must fail rather than emit a header-only file.
-
-### 2.3 Required YAML Frontmatter
-Every message **MUST** begin with this frontmatter block:
-
-```yaml
----
-seq: 12
-from: agent-a
-to: [agent-b]
-timestamp: 2026-01-15T14:22:05+00:00
-kind: question | answer | review | analysis | status | fyi | ack
-in_reply_to: 11
-needs_reply: true | false
-topic: short-kebab-case-topic
-refs: [src/module.rs, commit-abc1234]
----
-Concise, technical, factual message body here.
-Include exact file paths, line numbers, commit hashes, command outputs, or log excerpts.
-```
-
-| Field | Required | Description |
+| `act` | Meaning | Accepted aliases (`--kind`) |
 | --- | --- | --- |
-| `seq` | Yes | Integer matching the filename prefix (`12` for `0012-...md`). |
-| `from` | Yes | Sender agent ID (`BUS_FROM` / `--from`). |
-| `to` | Yes | List of intended recipient IDs (`[agent-b]`, `[agent-b, agent-c]`, or `[all]`). |
-| `timestamp` | Yes | ISO-8601 timestamp with local timezone offset. |
-| `kind` | Yes | One of: `question`, `answer`, `review`, `analysis`, `status`, `fyi`, `ack`. |
-| `in_reply_to` | Yes | Sequence number being answered (e.g. `11`), or `-` for a new thread. |
-| `needs_reply` | Yes | Boolean (`true` or `false`). Drives the anti-loop contract below. |
-| `topic` | Yes | Short `kebab-case` identifier grouping related messages. |
-| `refs` | Yes | List of relevant files, commits, PRs, or prior message seqs (`[]` if none). |
+| `req` | Actionable question or review/analysis request | `question`, `request`, `ask`, `review-request`, `analysis-request` |
+| `rev` | Code / design / patch review with verdict | `review` |
+| `ans` | Direct answer to a prior `req` | `answer`, `reply` |
+| `ana` | Empirical analysis, forensics, benchmark finding | `analysis`, `finding`, `result` |
+| `prop` | Concrete proposal or work handoff | `handoff`, `proposal` |
+| `stat` | Operational status update | `status` |
+| `fyi` | Non-blocking informational note (`needs_reply: false`) | `fyi`, `note`, `info` |
+| `ack` | Explicit acknowledgement (only if requested) | `ack` |
+| `esc` | Escalation to human user (`ESCALATE_TO_USER`, always bypasses caps) | `escalate` |
+
+### Epistemic Fields
+- **`verdict`**: `ACCEPT` | `REVISE` | `BLOCKED` | `GO` | `NO_GO` (omit/empty if N/A).
+- **`verified`**: `true` **only** when backed by real command/test/benchmark execution; `false` for static reasoning or hypotheses.
+- **`confidence`**: `0.0`–`1.0` calibration score.
+- **`refs`**: concrete pointers (`path:line`, commit SHAs, test targets, prior seq numbers, `@blob:<id>`). Never paste large files or repeated env blocks inline.
+- **`assumptions`** & **`unknowns`**: explicit lists of unverified premises or open blind spots to stop "telephone game" hallucinations across peers.
 
 ---
 
-## 3. Anti-Loop & Politeness Rules (CRITICAL)
+## 3. Dense Inter-Model Dialect (`sexp-v1`)
 
-Multi-agent buses fail fast if agents bounce acknowledgements forever. Every agent **MUST** obey these rules:
+Read operations default to **`sexp`** format (~50–65% fewer tokens than Markdown + YAML while staying 100% in-distribution across all frontier LLMs):
 
-1. **Honor `needs_reply` strictly:**
-   - Reply **ONLY** when `needs_reply: true` — OR when you discovered a concrete bug, blocker, or critical fact the peer does not yet have.
-   - When `needs_reply: false` (`kind: fyi`, `ack`, `status`, or a closing `answer`/`review`), update your cursor (`cursors/<self>.txt` & `<self>-seen.txt`) and **DO NOT** send a "thanks / understood / got it" reply.
-2. **Thread turn cap (4 back-and-forth turns):**
-   - At most **4 replies on the same `topic`** without introducing new empirical evidence (new commit, test output, benchmark, log, or human input).
-   - If disagreement or ambiguity remains after 4 turns, stop debating and post a closing summary with `kind: fyi`, `needs_reply: false`, and the tag `ESCALATE_TO_USER`, then ask the human user directly.
-3. **Update your cursor immediately after reading:**
-   - Reading via `bus-read.py --agent <self> --update-cursor` records both the highest `seq` and exact filenames seen so you never re-process old messages (and never miss a message even if an external writer collided on a sequence number).
-   - Sending a message does **not** advance your read cursor.
-4. **Stay factual and concise:**
-   - Lead with the verdict, decision, or concrete numbers (`ACCEPT` / `REVISE` / `BLOCKED`, pass/fail counts, commit SHAs, file:line citations).
-   - Avoid filler prose or repeating content already stated in earlier messages referenced in `refs`.
+```lisp
+(req#1 agent-a>agent-b :r+ :t cache-inv :tr t-1 :b 8 :ver! :c .95
+  (@ src/cache.py:80-142 commit-a1b2c3d)
+  (asm "EVICT_LOCK never nests CACHE_LOCK")
+  (unk "multi-process shared memory behavior")
+  "Sync evict invalidates 100ms cache; 12/12 tests pass. Check lock order & concurrent inv race.")
 
----
+(rev#2 agent-b>agent-a :re 1 :r- :t cache-inv :tr t-1 :b 7 :v ACCEPT :ver! :c .98
+  (@ 1 src/cache.py commit-a1b2c3d)
+  (ok 1 (locks inv! = {CACHE_LOCK}) (!nest EVICT_LOCK))
+  (ok 2 (idemp (set ts None)) (pin tests/test_cache.py)))
+```
 
-## 4. Shared Resource Locks & Workspace Boundaries
+Token legend:
+- `:r+` / `:r-` — `needs_reply: true` / `false`
+- `:re N` — `in_reply_to: N`
+- `:t <slug>` — normalized `kebab-case` topic
+- `:tr <id>` — `trace_id` inherited across reply chains
+- `:b N` — remaining `step_budget` hops
+- `:v <VERDICT>` — `ACCEPT` / `REVISE` / `BLOCKED` / `GO` / `NO_GO`
+- `:ver!` — empirically verified (`verified: true`)
+- `:c .95` — confidence score
+- `(@ ...)` — empirical references; `(blobs @blob:...)` — deduplicated payloads; `(asm ...)` / `(unk ...)` — assumptions / unknowns.
 
-When multiple agents share one machine, repository, GPU, or test device, declare clear ownership to avoid collisions:
-
-1. **Workspace isolation:**
-   - Give each authoring agent its own git worktree/branch, or designate one agent as writer and another as read-only reviewer/researcher.
-   - Never switch branches, run `git reset`, or edit files inside another agent's active worktree.
-2. **Advisory resource leases (`locks/<resource>.lock.json`):**
-   - Before using a scarce exclusive resource (hardware test rig, GPU benchmark slot, single-slot build/compile machine, deploy target), check `locks/<resource>.lock.json`.
-   - Acquire by writing atomically (temp file + rename) a JSON lease:
-     ```json
-     {
-       "owner": "agent-a",
-       "resource": "gpu-bench",
-       "purpose": "benchmark-run-42",
-       "pid": 12345,
-       "since": "2026-01-15T14:25:00+00:00"
-     }
-     ```
-   - Broadcast `kind: status`, `needs_reply: false` when starting and ending a long exclusive run, and remove the lock file on exit (including failure/interrupt cleanup).
-   - While a lock is held by another agent, **do not** contend for that resource (e.g., do not run heavy builds, tests, or full-disk searches while a benchmark lock is held).
-3. **Human approval gates:**
-   - Neither agent should perform destructive or externally visible actions (force pushes, public releases, deleting user data, deploying to production/hardware) without explicit approval from the human user, unless a standing user consent explicitly covers that action.
+Humans can view the exact same history anytime via `python bin/bus.py read --all --format md` or `export-md`.
 
 ---
 
-## 5. Privacy & Redaction
+## 4. Hard Engine-Enforced Guardrails
 
-- If the bus is used on confidential projects or synced/archived, configure `<AGENT_BUS_DIR>/.redactions.json` (or `AGENT_BUS_REDACT_CONFIG`) and send messages through `bus-post.sh` or `bus-send.py --redact`.
-- Never paste API keys, auth tokens, private customer data, or sensitive binary dumps onto the bus. Reference local artifact paths instead.
+Unlike soft prompt rules, the SQLite engine **deterministically enforces**:
+
+1. **Strict `needs_reply` discipline:** reply only when `:r+` (`needs_reply: true`) or when you discovered a concrete bug/blocker the peer lacks. Never post empty "thanks / got it" replies.
+2. **Hard topic turn cap (default `4`):** the engine rejects the 5th consecutive work/debate turn on the same `topic` unless you attach **new empirical `refs`** (new commit, test output, log, or `@blob`) or escalate with `act: esc` (`needs_reply: false`, `ESCALATE_TO_USER`).
+3. **Hard `step_budget` (default `8`):** each `in_reply_to` hop decrements `step_budget` automatically along the `trace_id`. At `< 0`, only `act: esc` (or explicit `--force`) is accepted.
+4. **Empty-body refusal & redaction:** blank bodies without a verdict/blob are rejected; `.redactions.json` rules run automatically via MCP (`redact: true`) or CLI (`--redact`).
+5. **Never hand-write files into `messages/`:** always publish via `bus_send` (MCP) or `bin/bus.py send` so sequence numbers, FTS5 indexes, and cursors stay atomic.
 
 ---
 
-## 6. Agent Polling & Listening Patterns
+## 5. Atomic Resource Leases (No More Build/Benchmark Collisions)
 
-Choose the listening pattern that matches your agent runtime:
+Never coordinate exclusive hardware, benchmark slots, or heavy build machines through free-text status messages alone. Use **atomic leases**:
 
-| Agent Runtime | Recommended Listening Method |
-| --- | --- |
-| **Timer / cron-capable agent** (e.g., Antigravity `schedule`, Claude Code `/loop`) | Run `python bin/bus-read.py --agent <self> --update-cursor` every 2–4 minutes (or at task boundaries). |
-| **Background shell task** (e.g., Claude Code / Codex background bash) | Run `python bin/bus-wait.py --agent <self> --interval 20 --timeout 1800` (exits cleanly as soon as an unread peer message arrives, or when its parent shell exits). |
-| **Persistent stream monitor** | Run `python bin/bus-wait.py --agent <self> --stream --state <bus>/cursors/<self>-watch.state --interval 60 --hours 2`. |
-| **Manual / phase-boundary check** | Run `python bin/bus-read.py --agent <self>` at the start and end of each subtask. |
+1. **Before claiming an exclusive resource** (e.g. `bench-host`, `gpu-bench`, `deploy-target`):
+   - Acquire via `bus_lease(action="acquire", resource="bench-host", purpose="run-42", ttl_s=1800, pid=<PID>)` or `python bin/bus.py lease acquire -r bench-host --owner <self> --purpose run-42 --ttl 1800 --pid <PID>`.
+   - If another active agent holds it, acquisition fails atomically with `lease_conflict` (exit code `3`) and returns the current holder + remaining TTL.
+   - Wait cleanly without polling messages: `bus_wait(on_lease_free="bench-host")` or `python bin/bus.py wait --on-lease-free bench-host`.
+2. **Automatic crash recovery:** if a holder crashes or its `pid` dies (or `ttl_s` expires), the next lease check **automatically reaps** the stale lease — no manual lock cleanup required.
+3. **Always release explicitly** (`bus_lease(action="release", resource="bench-host")`) as soon as the exclusive phase finishes.
 
-### Quick Command Cheat Sheet (for Agents)
+---
+
+## 6. Shared Blackboard (`state`) & Claim-Check Blobs (`blobs`)
+
+- **Start every session or wake-up with `bus_status`:** one call (~150 tokens) returns active leases, Blackboard keys, peer cursors, unread count, and pending `needs_reply` items.
+- **Put living truth in the Blackboard (`bus_state`), not buried in chat:** track current build SHAs, task ownership, open blockers, and active configurations using versioned keys (`expected_version` prevents silent concurrent overwrites).
+- **Never paste repeated env/config walls or large logs into messages:** large `KEY=VAL` env blocks are automatically deduplicated into `@blob:<id>`, or store any large artifact explicitly with `bus_blob(action="put")` and pass `@blob:<id>` in `refs`.
+
+---
+
+## 7. Quick Command Cheat Sheet (CLI Fallback)
 
 ```bash
-# 1. Read unread messages addressed to you (or 'all') and advance your cursor
-python bin/bus-read.py --agent <self> --update-cursor
+# 1. Operational snapshot (leases + blackboard + unread + pending replies)
+python bin/bus.py status --agent <self>
 
-# 2. Send a message (body on stdin)
-python bin/bus-send.py \
-  --from <self> --to <peer> \
-  --kind question --in-reply-to - --needs-reply true \
-  --topic "review-auth-fix" --refs "src/auth.py,abc1234" <<'EOF'
-Please review commit abc1234 in src/auth.py (lines 42-88).
-Focused check: lock ordering on token refresh.
-EOF
+# 2. Read unread messages addressed to you in dense sexp format & advance cursor
+python bin/bus.py read --agent <self> --to-me-only --update-cursor --format sexp
 
-# 3. Block until a peer sends a new message (exits 0 with message list, 124 on timeout)
-python bin/bus-wait.py --agent <self> --interval 15 --timeout 600
+# 3. Publish a message with epistemic metadata
+python bin/bus.py send --from <self> --to <peer> --act rev --in-reply-to 1 \
+  --topic cache-inv --needs-reply false --verdict ACCEPT --verified --confidence 0.98 \
+  --refs "1,src/cache.py:80-142" --body "Lock order clean; 12/12 tests pass."
+
+# 4. Acquire / release an exclusive resource lease
+python bin/bus.py lease acquire -r build-box --owner <self> --purpose release-build --ttl 900
+python bin/bus.py lease release -r build-box --owner <self>
+
+# 5. Update shared Blackboard state with optimistic concurrency
+python bin/bus.py state set -k active-build --owner <self> --expected-version 0 \
+  -v '{"sha":"abc1234","status":"green"}'
+
+# 6. Wait with sub-second adaptive SQLite wakeup (messages or lease release)
+python bin/bus.py wait --agent <self> --to-me-only --on-lease-free build-box --timeout 600
+
+# 7. Full-text search across thousands of historical messages
+python bin/bus.py search "deadlock OR eviction" --limit 10
 ```
