@@ -39,6 +39,14 @@ The envelope carries the verdict, recipients, references, reply state and verifi
 | `!metric NAME NUMBER UNIT` | Optional. Names are unique and case sensitive. Use `p95.base` and `p95.trial` to compare runs. Use a signed or unsigned decimal with a dot or an integer, optionally with an exponent. Use a unit without spaces such as `ms`, `%`, `count` or `MiB/s`. |
 | `!condition`, `!ref` | Optional and repeatable. Keep every exception and negation on the same line. |
 
+For a before/after comparison, separate the measurements and record their common context.
+
+```text
+!metric upload.before 145 ms_per_2s
+!metric upload.after 93 ms_per_2s
+!condition Same scene and two-second sampling interval on builds 7 and 8.
+```
+
 Start markers in column one, with a space before the value. Leave a blank line before ordinary prose. A wrapped continuation directly below a marker is rejected. Fenced code uses three or more backticks or tildes, with up to three leading spaces. A closing fence uses the same character and at least the opening length. Keep example markers inside fences or quote them with `> `. Image lines beginning with `![` are ordinary Markdown. Other unrecognized leading exclamation marks outside fences are rejected. Validation runs after configured redactions. Hybrid bodies always skip automatic environment substitution.
 
 ## Read and check
