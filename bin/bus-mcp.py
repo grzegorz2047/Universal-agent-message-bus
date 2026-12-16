@@ -23,6 +23,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bus_codec as codec
 import bus_common as common
+import bus_grammar as grammar
 import bus_store as store_mod
 
 SERVER_NAME = "universal-agent-message-bus"
@@ -73,7 +74,8 @@ TOOLS: list[dict[str, Any]] = [
                 "verified": {"type": "boolean", "default": False, "description": "True if backed by actual tool/test execution."},
                 "assumptions": {"type": "array", "items": {"type": "string"}},
                 "unknowns": {"type": "array", "items": {"type": "string"}},
-                "dialect": {"type": "string", "enum": ["text", "sexp", "md"], "default": "text"},
+                "dialect": {"type": "string", "enum": ["text", "sexp", "md", "symbolic"], "default": "text",
+                            "description": "symbolic accepts a JSON array [operator,...args] or a versioned frame."},
                 "blob_payload": {"type": "string", "description": "Optional large config/log/diff to store deduplicated as @blob:<id>."},
                 "blob_kind": {"type": "string", "default": "text"},
                 "blob_label": {"type": "string", "default": ""},
@@ -87,8 +89,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "bus_read",
         "description": (
-            "Read unread or filtered messages from the bus. Defaults to compact `sexp` wire format "
-            "to minimize token cost and atomically advances the reader's cursor when update_cursor=true."
+            "Read unread or filtered messages. The symbolic format returns oldest-first pages with "
+            "versioned symbolic bodies. Only unfiltered inbox pages can advance the cursor in this format."
         ),
         "inputSchema": {
             "type": "object",
@@ -103,8 +105,8 @@ TOOLS: list[dict[str, Any]] = [
                 "trace_id": {"type": "string"},
                 "act": {"type": "string"},
                 "limit": {"type": "integer", "default": 20},
-                "update_cursor": {"type": "boolean", "default": True},
-                "format": {"type": "string", "enum": ["sexp", "compact", "md", "json"], "default": "sexp"},
+                "update_cursor": {"type": "boolean", "description": "Defaults to false for symbolic preview and true otherwise."},
+                "format": {"type": "string", "enum": ["sexp", "compact", "md", "json", "symbolic"], "default": "sexp"},
             },
         },
     },
@@ -201,9 +203,35 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["action"],
         },
     },
+    {
+        "name": "bus_grammar",
+        "description": (
+            "Inspect and evolve symbolic terms. show returns typed templates (n number, s string, b bool, z null). "
+            "A frame @ID [rule,...leaves] uses a zero-based rule and depth-first leaves. "
+            "Use decode before acting on unfamiliar frames. preview is read-only. evolve may activate validated rules. "
+            "For feedback supply version, rule and result. A fail retires that rule unless pinned."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["show", "history", "preview", "evolve", "encode", "decode", "feedback"]},
+                "version": {"type": "string", "description": "Grammar ID for show, encode or feedback"},
+                "rule": {"type": "integer", "minimum": 0},
+                "result": {"type": "string", "enum": ["ok", "fail"]},
+                "body": {"type": "string", "description": "JSON term or frame for encode/decode"},
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 RESOURCES: list[dict[str, Any]] = [
+    {
+        "uri": "bus://symbolic",
+        "name": "Symbolic Language Specification",
+        "description": "Terms, learned productions, version handling and feedback.",
+        "mimeType": "text/markdown",
+    },
     {
         "uri": "bus://protocol",
         "name": "Bus Protocol Specification",
@@ -278,6 +306,16 @@ class BusMCPServer:
 
     def call_tool(self, name: str, args: dict[str, Any]) -> tuple[str, bool]:
         try:
+            if name == "bus_grammar":
+                action = str(args["action"])
+                if action not in ("show", "history", "preview", "evolve", "encode", "decode", "feedback"):
+                    raise ValueError("unsupported grammar action")
+                result = grammar.command(self.store, action, body=args.get("body"), version=args.get("version"),
+                                         rule=args.get("rule"), agent=self._resolve_agent(None), result=args.get("result"))
+                if "body" in result:
+                    return result["body"], False
+                return json.dumps(result, ensure_ascii=False, separators=(",", ":")), False
+
             if name == "bus_status":
                 agent = self._resolve_agent(args.get("agent"))
                 snap = self.store.status(agent=agent)
@@ -319,7 +357,8 @@ class BusMCPServer:
 
             if name == "bus_read":
                 agent = self._resolve_agent(args.get("agent"))
-                update_cursor = bool(args.get("update_cursor", True)) and (agent is not None)
+                symbolic = args.get("format") == "symbolic"
+                update_cursor = bool(args.get("update_cursor", not symbolic)) and (agent is not None)
                 msgs = self.store.read(
                     agent=agent,
                     since=args.get("since"),
@@ -332,7 +371,10 @@ class BusMCPServer:
                     act=args.get("act"),
                     limit=int(args.get("limit", 20)),
                     update_cursor=update_cursor,
+                    page=symbolic,
                 )
+                if symbolic:
+                    return grammar.render(self.store, msgs), False
                 return self._format_messages(msgs, args.get("format", "sexp")), False
 
             if name == "bus_wait":
@@ -454,11 +496,12 @@ class BusMCPServer:
             return json.dumps({"error": "invalid_request", "message": str(exc)}, ensure_ascii=False), True
 
     def read_resource(self, uri: str) -> tuple[str, str]:
-        if uri == "bus://protocol":
-            local_proto = self.store.bus_dir / "PROTOCOL.md"
-            repo_proto = Path(__file__).resolve().parent.parent / "PROTOCOL.md"
+        if uri in ("bus://protocol", "bus://symbolic"):
+            filename = "SYMBOLIC.md" if uri == "bus://symbolic" else "PROTOCOL.md"
+            local_proto = self.store.bus_dir / filename
+            repo_proto = Path(__file__).resolve().parent.parent / filename
             target = local_proto if local_proto.is_file() else repo_proto
-            text = target.read_text(encoding="utf-8") if target.is_file() else "PROTOCOL.md not found"
+            text = target.read_text(encoding="utf-8") if target.is_file() else f"{filename} not found"
             return text, "text/markdown"
         if uri == "bus://status":
             return codec.format_sexp_status(self.store.status(agent=self.default_agent)), "text/plain"

@@ -15,6 +15,7 @@ Subcommands:
     status     Compact operational briefing (leases, blackboard, cursors, unread/pending replies)
     migrate    Import a v1 filesystem bus (messages/*.md + cursors/*.txt) into SQLite WAL
     export-md  Export SQLite messages to human-readable Markdown files
+    grammar    Inspect, evolve and use symbolic term grammars
     mcp        Start the zero-dependency JSON-RPC 2.0 MCP stdio server
 """
 
@@ -31,6 +32,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bus_codec as codec
 import bus_common as common
+import bus_grammar as grammar
 import bus_store as store_mod
 
 
@@ -80,10 +82,11 @@ def cmd_init(args: argparse.Namespace) -> int:
         default_step_budget=args.step_budget,
     )
 
-    repo_protocol = Path(__file__).resolve().parent.parent / "PROTOCOL.md"
-    dst_protocol = bus_dir / "PROTOCOL.md"
-    if repo_protocol.is_file() and (args.force_protocol or not dst_protocol.exists()):
-        shutil.copy2(repo_protocol, dst_protocol)
+    for filename in ("PROTOCOL.md", "SYMBOLIC.md"):
+        repo_protocol = Path(__file__).resolve().parent.parent / filename
+        dst_protocol = bus_dir / filename
+        if repo_protocol.is_file() and (args.force_protocol or not dst_protocol.exists()):
+            shutil.copy2(repo_protocol, dst_protocol)
 
     print(f"Initialized v2 agent bus (SQLite WAL) at: {bus_dir}")
     if agents:
@@ -179,11 +182,14 @@ def cmd_read(args: argparse.Namespace) -> int:
             act=args.act,
             limit=args.limit,
             update_cursor=args.update_cursor,
+            page=args.format == "symbolic",
         )
     except ValueError as exc:
         print(f"bus read: {exc}", file=sys.stderr)
         return 2
-    if msgs or args.format in ("json", "sexp"):
+    if args.format == "symbolic":
+        print(grammar.render(store, msgs))
+    elif msgs or args.format in ("json", "sexp"):
         _print_messages(msgs, args.format)
     return 0
 
@@ -365,6 +371,21 @@ def cmd_export_md(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_grammar(args: argparse.Namespace) -> int:
+    store = store_mod.BusStore(common.resolve_bus_dir(args.bus_dir))
+    body = args.body
+    try:
+        if args.action in ("encode", "decode") and body is None and not sys.stdin.isatty():
+            body = sys.stdin.buffer.read().decode("utf-8")
+        result = grammar.command(store, args.action, body=body, version=args.version,
+                                 rule=args.rule, agent=args.agent or os.environ.get("BUS_FROM"), result=args.result)
+    except ValueError as exc:
+        print(f"bus grammar: {exc}", file=sys.stderr)
+        return 2
+    print(result["body"] if "body" in result else json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+    return 0
+
+
 def cmd_mcp(args: argparse.Namespace) -> int:
     import importlib.util
 
@@ -448,7 +469,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--act", default=None)
     sp.add_argument("--limit", type=int, default=0)
     sp.add_argument("--update-cursor", action="store_true")
-    sp.add_argument("--format", default="sexp", choices=["sexp", "compact", "md", "json"])
+    sp.add_argument("--format", default="sexp", choices=["sexp", "compact", "md", "json", "symbolic"])
     sp.set_defaults(func=cmd_read)
 
     # wait
@@ -532,6 +553,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--out", dest="out_dir", default=None)
     sp.add_argument("--since", type=int, default=0)
     sp.set_defaults(func=cmd_export_md)
+
+    sp = sub.add_parser("grammar", help="Learn versioned symbolic rules, or encode/decode one term")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("action", choices=["show", "history", "preview", "evolve", "pin", "resume", "encode", "decode", "feedback"])
+    sp.add_argument("--body", help="Term or frame (defaults to stdin for encode/decode)")
+    sp.add_argument("--version", help="Grammar ID for show, encode, feedback or pin (base for no rules)")
+    sp.add_argument("--rule", type=int, help="Zero-based rule index for feedback")
+    sp.add_argument("--agent", help="Agent submitting feedback (default: BUS_FROM)")
+    sp.add_argument("--result", choices=["ok", "fail"], help="Whether the rule was understood correctly")
+    sp.set_defaults(func=cmd_grammar)
 
     # mcp
     sp = sub.add_parser("mcp", help="Run zero-dependency MCP stdio server")

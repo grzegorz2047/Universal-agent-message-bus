@@ -45,7 +45,7 @@ Every message carries a canonical **speech act** (`act`) and explicit **epistemi
 
 ## 3. Dense Inter-Model Dialect (`sexp-v1`)
 
-Read operations default to **`sexp`** format (~50–65% fewer tokens than Markdown + YAML while staying 100% in-distribution across all frontier LLMs):
+Read operations default to **`sexp`** format. Actual token cost depends on the message and tokenizer.
 
 ```lisp
 (req#1 agent-a>agent-b :r+ :t cache-inv :tr t-1 :b 8 :ver! :c .95
@@ -74,6 +74,23 @@ Token legend:
 Humans can view the exact same history anytime via `python bin/bus.py read --all --format md` or `export-md`.
 
 ---
+
+### 3.1 Optional evolving symbolic terms
+
+For repeated results and relations, set `dialect="symbolic"` and send a JSON array
+as the body string, e.g. `["support",7,731]`. Nested arrays represent terms.
+Use lower-case operator names, JSON scalar values and agreed units. Keep the
+usual envelope, reply policy and evidence references. Use a fresh operator if
+meaning changes. The bus preserves canonical JSON in SQLite.
+
+Use `bus_read(format="symbolic")` for oldest-first previews. A compressed body
+starts with `@<version>` followed by a space and a JSON array. Use
+`bus_grammar(action="decode",body=...)` on unfamiliar frames. Never guess a
+rule's meaning. Retrieve the exact version with `bus_grammar(action="show",version=...)`.
+Report a mismatched interpretation with `bus_grammar(action="feedback",version=...,rule=0,result="fail")`,
+using the actual zero-based rule index. A failure withdraws the production from
+automatic use until the reporting agent sends `ok`. Pinned grammars defer this
+change until resumed. See [the full specification](SYMBOLIC.md) in the repository.
 
 ## 4. Hard Engine-Enforced Guardrails
 

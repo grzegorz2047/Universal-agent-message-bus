@@ -29,12 +29,14 @@ from typing import Any, Iterator
 
 import bus_codec as codec
 import bus_common as common
+import bus_grammar as grammar
+import bus_language as lang
 
 SCHEMA_VERSION = 2
 
 CANONICAL_ACTS = ("req", "rev", "ans", "ana", "prop", "stat", "fyi", "ack", "esc")
 VALID_VERDICTS = ("", "NONE", "ACCEPT", "REVISE", "BLOCKED", "GO", "NO_GO")
-VALID_DIALECTS = ("text", "sexp", "md")
+VALID_DIALECTS = ("text", "sexp", "md", "symbolic")
 
 # Maps both canonical v2 acts and real-world v1/organic kinds to (act, canonical_kind).
 KIND_TO_ACT: dict[str, tuple[str, str]] = {
@@ -622,12 +624,28 @@ class BusStore:
         clean_assumptions = [a.strip() for a in (assumptions or []) if a and a.strip()]
         clean_unknowns = [u.strip() for u in (unknowns or []) if u and u.strip()]
         clean_body = (body or "").replace("\r\n", "\n").strip()
+        symbolic = clean_dialect == "symbolic"
+        if symbolic:
+            # Resolve the original rule before redaction. Always persist the
+            # canonical tree, so FTS and existing readers never depend on an ID.
+            if clean_body.startswith("@"):
+                with self._read_conn() as conn:
+                    term = grammar.decode(conn, clean_body)
+            else:
+                term = lang.parse(clean_body)
+            clean_body = lang.dump(term)
+            auto_dedup_env = False
 
         if redact or redact_config:
             loaded = _load_redactor(self.bus_dir, redact_config)
             if loaded is not None:
                 mod, rules = loaded
-                clean_body = mod.apply_redactions(clean_body, rules)
+                if symbolic:
+                    term = lang.redact(term, lambda text: mod.apply_redactions(text, rules))
+                    clean_body = lang.dump(term)
+                    lang.parse(clean_body)
+                else:
+                    clean_body = mod.apply_redactions(clean_body, rules)
                 clean_topic = normalize_topic(mod.apply_redactions(clean_topic, rules))
                 clean_assumptions = [mod.apply_redactions(a, rules) for a in clean_assumptions]
                 clean_unknowns = [mod.apply_redactions(u, rules) for u in clean_unknowns]
@@ -775,6 +793,8 @@ class BusStore:
                 ),
             )
             seq = int(cur.lastrowid)
+            if symbolic:
+                grammar.observe(conn)
             if not resolved_trace:
                 resolved_trace = f"t-{seq}"
                 conn.execute("UPDATE messages SET trace_id = ? WHERE seq = ?", (resolved_trace, seq))
@@ -826,6 +846,7 @@ class BusStore:
         act: str | None = None,
         limit: int = 0,
         update_cursor: bool = False,
+        page: bool = False,
     ) -> list[dict[str, Any]]:
         """Read messages with indexed SQLite filtering and atomic cursor advancement."""
         self.ensure_initialized()
@@ -863,7 +884,24 @@ class BusStore:
                 params.append(norm_act)
 
             where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-            rows = conn.execute(f"SELECT * FROM messages {where} ORDER BY seq ASC", params).fetchall()
+            query = conn.execute(f"SELECT * FROM messages {where} ORDER BY seq ASC", params)
+            if page:
+                # The adaptive client consumes ordered pages. Check recipients
+                # before counting rows and never acknowledge a concurrent insert.
+                msgs = []
+                for row in query:
+                    msg = self._row_to_msg(row)
+                    if clean_agent and to_me_only and not common.is_addressed_to(msg, clean_agent):
+                        continue
+                    msgs.append(msg)
+                    if limit > 0 and len(msgs) == limit:
+                        break
+                query.close()
+                filtered = read_all or since is not None or topic or trace_id or act or needs_reply_only
+                if update_cursor and clean_agent and msgs and not filtered:
+                    self.set_cursor(clean_agent, msgs[-1]["seq"], status="idle")
+                return msgs
+            rows = query.fetchall()
             latest_row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM messages").fetchone()
             latest_seq = int(latest_row["m"]) if latest_row else 0
 
