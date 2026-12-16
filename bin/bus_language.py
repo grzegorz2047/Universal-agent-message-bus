@@ -60,11 +60,17 @@ def _type(value: Any) -> str:
     raise ValueError("expected finite number, string, boolean, null or nested term")
 
 
+def _repeat(pattern: list) -> bool:
+    return (len(pattern) == 2 and isinstance(pattern[1], list)
+            and len(pattern[1]) == 2 and pattern[1][0] == "*")
+
+
 def _visit(tree: Any, *, coded: bool = False, template: bool = False) -> None:
     remaining = MAX_NODES
+    has_repeat = False
 
     def visit(node: Any, depth: int) -> None:
-        nonlocal remaining
+        nonlocal remaining, has_repeat
         remaining -= 1
         if remaining < 0 or depth > MAX_DEPTH:
             raise ValueError("symbolic tree too large or deeply nested")
@@ -79,6 +85,12 @@ def _visit(tree: Any, *, coded: bool = False, template: bool = False) -> None:
         if not (coded and type(head) is int and head >= 0):
             if not isinstance(head, str) or not OP.fullmatch(head):
                 raise ValueError("operator must match [a-z][a-z0-9_]{0,39}")
+        if template and _repeat(node):
+            if has_repeat or not isinstance(node[1][1], list):
+                raise ValueError("one homogeneous sequence of terms is allowed per rule")
+            has_repeat = True
+            visit(node[1][1], depth + 1)
+            return
         for child in node[1:]:
             visit(child, depth + 1)
 
@@ -117,7 +129,12 @@ def _shape(node: Any) -> Any:
 def _bind(template: Any, value: Any, args: list) -> bool:
     """Bind one bounded production. A t slot transports a whole uncoded term."""
     if isinstance(template, list):
-        if not isinstance(value, list) or len(value) != len(template) or value[0] != template[0]:
+        if not isinstance(value, list) or not value or value[0] != template[0]:
+            return False
+        if _repeat(template):
+            args.append(len(value) - 1)
+            return all(_bind(template[1][1], child, args) for child in value[1:])
+        if len(value) != len(template):
             return False
         for i in range(1, len(template)):
             if not _bind(template[i], value[i], args):
@@ -129,6 +146,16 @@ def _bind(template: Any, value: Any, args: list) -> bool:
     return True
 
 
+def _sequences(shape: list):
+    """Offer one variable-length homogeneous child run at any depth."""
+    if len(shape) > 1 and isinstance(shape[1], list) and all(x == shape[1] for x in shape[2:]):
+        yield [shape[0], ["*", shape[1]]], len(shape) - 1
+    for i, child in enumerate(shape[1:], 1):
+        if isinstance(child, list):
+            for replacement, length in _sequences(child):
+                yield [*shape[:i], replacement, *shape[i+1:]], length
+
+
 def _patterns(node: list):
     # Generalize one direct child only when another structured sibling is fixed.
     # Record its shape, never its values, to distinguish variation from repetition.
@@ -136,6 +163,8 @@ def _patterns(node: list):
     if nested:
         shape = _shape(node)
         yield dump(shape), None
+        for sequence, length in _sequences(shape):
+            yield dump(sequence), length
         if len(nested) > 1:
             for i in nested:
                 generalized = shape.copy()
@@ -148,13 +177,27 @@ def _patterns(node: list):
 def _expand(template: list, args: list) -> list:
     values = iter(args)
 
-    def fill(part: Any) -> Any:
-        if isinstance(part, list):
-            return [part[0], *(fill(x) for x in part[1:])]
+    def take():
         try:
-            value = next(values)
+            return next(values)
         except StopIteration as exc:
             raise ValueError("missing grammar argument") from exc
+
+    remaining = MAX_NODES
+
+    def fill(part: Any) -> Any:
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0:
+            raise ValueError("expanded rule exceeds node limit")
+        if isinstance(part, list):
+            if _repeat(part):
+                length = take()
+                if type(length) is not int or not 0 <= length <= remaining:
+                    raise ValueError("invalid sequence length")
+                return [part[0], *(fill(part[1][1]) for _ in range(length))]
+            return [part[0], *(fill(x) for x in part[1:])]
+        value = take()
         if part == "t":
             _visit(value)
             return value
@@ -181,7 +224,8 @@ class Grammar:
         # rule count and rule size, encoding visits O(nodes) positions.
         self.by_head = {}
         for i, rule in enumerate(rules):
-            self.by_head.setdefault((rule[0], len(rule)), []).append((i, rule))
+            arity = None if _repeat(rule) else len(rule)
+            self.by_head.setdefault((rule[0], arity), []).append((i, rule))
         if len({dump(rule) for rule in rules}) != len(rules):
             raise ValueError("duplicate grammar rule")
         digest = hashlib.sha256(("symbolic/1\n" + dump(rules)).encode()).hexdigest()
@@ -195,13 +239,22 @@ class Grammar:
         def pack(node: Any) -> Any:
             if not isinstance(node, list):
                 return node
-            for code, template in self.by_head.get((node[0], len(node)), ()):
+            exact = self.by_head.get((node[0], len(node)), ())
+            repeated = self.by_head.get((node[0], None), ())
+            for code, template in sorted((*exact, *repeated)):
                 args = []
                 if _bind(template, node, args):
                     return [code, *args]
             return [node[0], *(pack(x) for x in node[1:])]
 
-        return pack(tree)
+        packed = pack(tree)
+        if packed != tree:
+            # Empty runs can add a length word to a term at the node limit.
+            try:
+                _visit(packed, coded=True)
+            except ValueError:
+                return tree
+        return packed
 
     def encode(self, tree: list, cost: Callable = estimate) -> str:
         """Choose the canonical form when a short frame would cost more."""
@@ -275,7 +328,9 @@ def evolve(samples: list[list], active: Grammar, cost: Callable = estimate,
     for pattern in candidates[:24]:
         trial = Grammar(child.rules + [json.loads(pattern)])
         trial_score = score(trial, train)
-        if trial_score < best:
+        # A different checksum can tokenize more cheaply by chance. Never
+        # add a shadowed production solely for its effect on the prefix.
+        if trial_score < best and any(trial.pack(t) != child.pack(t) for t in train):
             child, best = trial, trial_score
         if len(child.rules) == MAX_RULES:
             break

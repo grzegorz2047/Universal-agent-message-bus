@@ -74,6 +74,9 @@ TOOLS: list[dict[str, Any]] = [
                 "topic": {"type": "string", "description": "Short topic slug (auto-normalized to kebab-case)."},
                 "body": {"type": "string", "description": "Concise factual body (plain text or sexp AST)."},
                 "needs_reply": {"type": "boolean", "default": False},
+                "closes": {"type": "array", "items": {"type": "integer", "minimum": 1},
+                           "minItems": 1, "uniqueItems": True,
+                           "description": "Explicitly resolve only these requests. Requires the configured recipient identity."},
                 "in_reply_to": {"type": ["integer", "string", "null"], "description": "Parent seq number if replying."},
                 "refs": {"type": "array", "items": {"type": "string"}, "description": "File:line, commit SHAs, seqs, or @blob refs."},
                 "verdict": {"type": "string", "enum": ["", "NONE", "ACCEPT", "REVISE", "BLOCKED", "GO", "NO_GO"]},
@@ -108,6 +111,8 @@ TOOLS: list[dict[str, Any]] = [
                 "include_self": {"type": "boolean", "default": False},
                 "to_me_only": {"type": "boolean", "default": True},
                 "needs_reply_only": {"type": "boolean", "default": False},
+                "pending_only": {"type": "boolean", "default": False,
+                                 "description": "Preview current open requests for this agent across both cursors."},
                 "topic": {"type": "string"},
                 "trace_id": {"type": "string"},
                 "act": {"type": "string"},
@@ -130,6 +135,7 @@ TOOLS: list[dict[str, Any]] = [
                 "agent": {"type": "string"},
                 "since": {"type": "integer"},
                 "to_me_only": {"type": "boolean", "default": True},
+                "batch_ms": {"type": "integer", "minimum": 0, "default": 0},
                 "on_lease_free": {"type": "string", "description": "Also wake up if this resource lease becomes free."},
                 "timeout": {"type": "number", "default": 60.0},
                 "update_cursor": {"type": "boolean", "default": False},
@@ -347,6 +353,11 @@ class BusMCPServer:
                 sender = self._resolve_agent(args.get("from"))
                 if not sender:
                     return "error: 'from' agent is required (or pass --agent / BUS_FROM)", True
+                identity = self._resolve_agent(None)
+                if identity and sender != identity and args.get("in_reply_to") is not None:
+                    raise ValueError("a reply must use the configured server identity")
+                if "closes" in args and (sender != identity or args["closes"] is None):
+                    raise ValueError("closes requires the configured server identity and a list of request numbers")
                 recipients = self._resolve_recipients(sender, args.get("to"))
                 msg = self.store.send(
                     sender=sender,
@@ -356,6 +367,7 @@ class BusMCPServer:
                     body=str(args.get("body", "")),
                     needs_reply=bool(args.get("needs_reply", False)),
                     in_reply_to=args.get("in_reply_to"),
+                    closes=args.get("closes"),
                     refs=args.get("refs") or [],
                     verdict=args.get("verdict"),
                     confidence=args.get("confidence"),
@@ -385,6 +397,7 @@ class BusMCPServer:
                     include_self=bool(args.get("include_self", False)),
                     to_me_only=bool(args.get("to_me_only", True)),
                     needs_reply_only=bool(args.get("needs_reply_only", False)),
+                    pending_only=bool(args.get("pending_only", False)),
                     topic=args.get("topic"),
                     trace_id=args.get("trace_id"),
                     act=args.get("act"),
@@ -404,6 +417,7 @@ class BusMCPServer:
                     since=args.get("since"),
                     to_me_only=bool(args.get("to_me_only", True)),
                     on_lease_free=args.get("on_lease_free"),
+                    batch_ms=args.get("batch_ms", 0),
                     timeout=float(args.get("timeout", 60.0)),
                     limit=int(args.get("limit", 0)),
                     update_cursor=bool(args.get("update_cursor", False)),

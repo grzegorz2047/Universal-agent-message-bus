@@ -103,3 +103,13 @@ Program tworzy tymczasową bazę, którą usuwa po zakończeniu. Nie wymaga kont
 Jeśli model przeczyta pytanie i zamknie program, po ponownym uruchomieniu znajdzie je na liście spraw oczekujących w `status`. Potwierdzenie odbioru nadal pozostawia pytanie otwarte. Odpowiedź powiązana z numerem pytania zamyka sprawę, a autor może ją też wycofać. Skrzynka i widok całej rozmowy zapamiętują osobno miejsca, w których skończyliśmy czytać.
 
 Przy wielu podobnych raportach program potrafi zapisać powtarzające się pola raz dla całej grupy. Jeśli zmienia się cała sekcja raportu, może wstawić ją w formularz w jednym miejscu. Format `adaptive` porównuje koszt kilku zapisów. Przy krótkiej wiadomości może wybrać zwykłą listę. Przykład można uruchomić poleceniem `python -I examples/pages.py`.
+
+## Gdy kilka osób odpowiada na jedno pytanie
+
+A prosi B i C o sprawdzenie kompilacji. Po odpowiedzi B sprawa pozostaje otwarta dla C. Jeśli wystarczy jedna odpowiedź, A wysyła pytanie do `all`. Zestaw odbiorców wskazanych imiennie nie zmienia się po dołączeniu nowego uczestnika.
+
+Po przerwie polecenie `read --agent c --pending-only` odnajduje także pytania, które C już przeczytał. Pole `in_reply_to` wskazuje, do której wypowiedzi C się odnosi. Opcjonalne `--closes 12,17` oznacza, że w tej wiadomości C załatwia dokładnie sprawy 12 i 17. Jeśli ktoś był szybszy przy pytaniu do wszystkich, druga odpowiedź nadal zostaje w historii.
+
+Raport może zawierać dowolną liczbę błędów w granicach rozmiaru wiadomości. Wspólny formularz zapisuje liczbę wpisów, a potem ich wartości w kolejności. Gdy błędów nie ma, wpis `["errors"]` oznacza pustą listę błędów. Każdy term ma nazwę, więc samo `[]` nie jest wiadomością.
+
+[Ćwiczenie z trzema uczestnikami](../../README.md#resuming-a-session--wznawianie-sesji) · [Próba rozumienia wiadomości](../../examples/comprehension.py)

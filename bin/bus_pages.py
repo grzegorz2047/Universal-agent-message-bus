@@ -7,6 +7,31 @@ from typing import Callable
 import bus_language as lang
 
 
+# row1 has immutable field order and defaults. Preserve every unknown field
+# in the extension object so later metadata survives older decoders.
+ROW_FIELDS = ("seq", "timestamp", "from", "to", "act", "kind", "trace_id",
+              "step_budget", "topic", "dialect", "body")
+ROW_DEFAULTS = dict(in_reply_to=None, needs_reply=False, refs=[], verdict="", confidence=None,
+                    verified=False, assumptions=[], unknowns=[], blob_refs=[], legacy_filename=None)
+
+
+def _row(msg):
+    if not all(k in msg for k in (*ROW_FIELDS, *ROW_DEFAULTS)):
+        return None
+    extras = {k: v for k, v in msg.items() if k not in ROW_FIELDS and
+              (k not in ROW_DEFAULTS or lang.dump(v) != lang.dump(ROW_DEFAULTS[k]))}
+    return lang.dump(["row1", *(msg[k] for k in ROW_FIELDS), extras])
+
+
+def _select(raw: str, choices: list[str], cost: Callable) -> str:
+    """A small estimated win may be a loss on the actual tokenizer."""
+    baseline = cost(raw)
+    size = len(raw.encode())
+    winner = min((s for s in choices if len(s.encode()) <= size), default=raw, key=cost)
+    saving = baseline - cost(winner)
+    return winner if saving >= 8 and 100 * saving >= 5 * baseline else raw
+
+
 def encode(messages: list[dict], grammar: lang.Grammar, known_version: str | None = None,
            cost: Callable = lang.estimate) -> str:
     """Compare complete payloads, charging for the dictionary on a cache miss."""
@@ -14,6 +39,10 @@ def encode(messages: list[dict], grammar: lang.Grammar, known_version: str | Non
     if not messages:
         return raw
     first = messages[0]
+    if any(m.keys() != first.keys() for m in messages[1:]):
+        # A rectangular projection must not drop optional metadata such as
+        # closes or already_closed when it occurs in only some messages.
+        return raw
     # Python equality conflates true, 1 and 1.0, including in nested metadata.
     common = {}
     for key, value in first.items():
@@ -30,7 +59,11 @@ def encode(messages: list[dict], grammar: lang.Grammar, known_version: str | Non
         if msg["dialect"] == "symbolic":
             row[body] = lang.parse(msg["body"])
         rows.append(row)
-    choices = [raw, lang.dump(page)]
+    choices = [lang.dump(page)]
+    if len(messages) == 1:
+        single = _row(first)
+        if single:
+            choices.append(single)
     if grammar.rules:
         cached = known_version == grammar.version
         framed = []
@@ -54,12 +87,16 @@ def encode(messages: list[dict], grammar: lang.Grammar, known_version: str | Non
                 changed = True
         if cached:
             choices.append(lang.dump(framed))
+            if len(framed) == 1:
+                single = _row(framed[0])
+                if single:
+                    choices.append(single)
         if changed:
             page["grammar"] = grammar.version
             if not cached:
                 page["rules"] = grammar.rules
             choices.append(lang.dump(page))
-    return min(choices, key=cost)
+    return _select(raw, choices, cost)
 
 
 def decode(text: str, lookup: Callable | None = None) -> list[dict]:
@@ -68,6 +105,12 @@ def decode(text: str, lookup: Callable | None = None) -> list[dict]:
         page = json.loads(text)
     except (TypeError, RecursionError, ValueError) as exc:
         raise ValueError("invalid adaptive JSON") from exc
+    if isinstance(page, list) and page and page[0] == "row1":
+        if (len(page) != len(ROW_FIELDS) + 2 or not isinstance(page[-1], dict)
+                or set(page[-1]).intersection(ROW_FIELDS)):
+            raise ValueError("invalid row1 envelope")
+        defaults = {k: [] if isinstance(v, list) else v for k, v in ROW_DEFAULTS.items()}
+        page = [{**defaults, **dict(zip(ROW_FIELDS, page[1:-1])), **page[-1]}]
     if isinstance(page, list):
         if not all(isinstance(m, dict) and isinstance(m.get("body"), str) for m in page):
             raise ValueError("expected message array")

@@ -71,6 +71,7 @@ Universal-agent-message-bus/
 │   ├── bus-wait.py                 # Legacy v1 flat-file watcher
 │   └── bus-*.sh                    # Optional thin POSIX shell wrappers
 ├── examples/
+│   ├── comprehension.py           # Paired JSON and frame comprehension pilot
 │   ├── pages.py                    # Compare cold and cached pages
 │   ├── evolve.py                   # Learn two rules and retire one in a temporary bus
 │   ├── redactions.example.json     # Sample redaction rule config
@@ -79,6 +80,7 @@ Universal-agent-message-bus/
 └── tests/
     ├── test_bus.py                 # v1 compatibility test suite
     ├── test_bus_v2.py              # v2 SQLite WAL, guardrails, leases, blackboard, blobs, MCP & migration tests
+    ├── test_trio.py                # Multiple responders, recovery, compact rows and sequence slots
     ├── test_session.py             # Recovery, independent cursors, concurrent learning and pages
     └── test_symbolic.py            # Term validation, induction, feedback, CLI, MCP and pagination
 ```
@@ -183,11 +185,27 @@ Use `python bin/bus.py read --all --format md` or `python bin/bus.py export-md` 
 
 ## Resuming a session · Wznawianie sesji
 
-**EN** · An open question survives a read and a restart. Check `status`, then reply with `--in-reply-to N`. The inbox and general feed have separate cursors. Use [adaptive pages](SYMBOLIC.md#adaptive-pages) to include a dictionary when it saves space. Compare full responses with `python -I examples/pages.py`.
+**EN** · An open question survives a read and a restart. Use `read --agent NAME --pending-only` to recover open requests. Reply with `--in-reply-to N` and optionally `--closes N,M` to specify which requests the message resolves. The inbox and general feed have separate cursors. Use [adaptive pages](SYMBOLIC.md#adaptive-pages) to include a dictionary when it saves space. Compare full responses with `python -I examples/pages.py`.
 
-**PL** · Pytanie pozostaje otwarte po odczycie i ponownym uruchomieniu. Sprawdź `status`, a następnie odpowiedz z `--in-reply-to N`. Skrzynka i widok ogólny mają osobne kursory. Format `adaptive` uwzględnia koszt słownika i wspólnych pól. Polecenie `python -I examples/pages.py` porównuje całe odpowiedzi.
+**PL** · Pytanie pozostaje otwarte po odczycie i ponownym uruchomieniu. Polecenie `read --agent NAZWA --pending-only` zwraca treść otwartych pytań. Odpowiedz z `--in-reply-to N`. Opcjonalne `--closes N,M` wskazuje dokładnie, które sprawy zamyka wiadomość. Skrzynka i widok ogólny mają osobne kursory. Format `adaptive` uwzględnia koszt słownika i wspólnych pól. Polecenie `python -I examples/pages.py` porównuje całe odpowiedzi.
 
 [Reply rules · Zasady odpowiedzi](PROTOCOL.md#resuming-work-after-a-restart) · [Test cases · Przypadki testowe](tests/test_session.py)
+
+### Try a review with three participants · Wypróbuj rozmowę trzech uczestników
+
+Run the following in a fresh directory. Wykonaj polecenia w nowym katalogu roboczym z kopią repozytorium.
+
+```sh
+python -I bin/bus.py init --dir .review-demo --agents a,b,c
+python -I bin/bus.py send --dir .review-demo --from a --to b,c --topic build --act req --needs-reply true --body "Review build 42"
+python -I bin/bus.py read --dir .review-demo --agent b --pending-only --format json
+python -I bin/bus.py send --dir .review-demo --from b --to a --topic build --act rev --in-reply-to 1 --closes 1 --body "Tests passed"
+python -I bin/bus.py read --dir .review-demo --agent c --pending-only --format json
+```
+
+**EN** · C still has an open review. A broadcast to `all` would have closed for everyone after B replied. To receive a single compact row or a whole page, use `--format adaptive` with `grammar decode-page`. Both sides should use the current decoder. The [comprehension pilot](SYMBOLIC.md#paired-comprehension-pilot) compares the interpretation of frames and JSON.
+
+**PL** · C nadal ma otwarte zadanie. Gdyby A wysłał pytanie do `all`, odpowiedź B zamknęłaby je dla wszystkich. Do odczytu pojedynczego wiersza lub strony użyj `--format adaptive` i `grammar decode-page`. Obie strony powinny używać aktualnego dekodera. [Próba porównawcza](SYMBOLIC.md#paired-comprehension-pilot) sprawdza interpretację ramek i JSON.
 
 ## Running Tests
 

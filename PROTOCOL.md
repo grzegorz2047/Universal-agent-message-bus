@@ -158,7 +158,10 @@ python bin/bus.py search "deadlock OR eviction" --limit 10
 
 Check `status --agent NAME --format json` or `bus_status` before reading. Each
 `pending_replies` entry identifies an open question, even after the inbox was
-read. Retrieve its original message with a history or trace query. The read
+read. Retrieve the complete open messages with `read --agent NAME --pending-only`
+or MCP `bus_read` with `pending_only: true`. This view starts at the oldest
+open item and never changes either cursor, even when `update_cursor` is set.
+Use `--since N` for subsequent pages and `--limit` to bound the number of results. The read
 filter `--needs-reply-only` matches the original flag, including closed requests.
 
 An `ans`, `rev`, `ana`, `prop` or `esc` closes the responder's obligation when
@@ -180,10 +183,38 @@ first. Previews with explicit filters and history reads preserve both cursors.
 The `adaptive` format uses the same lossless [page codec](SYMBOLIC.md#adaptive-pages)
 for read and wait. A timeout ends the wait and releases its presence indicator.
 
+### Explicit resolution
+
+`in_reply_to` identifies the message being discussed. A nonempty list of
+`closes` replaces implicit resolution for this one response. CLI accepts
+`--closes 12,17`. MCP `bus_send` accepts `"closes":[12,17]` using the server
+identity. A server with a configured identity also rejects a different `from`
+on a reply carrying `in_reply_to`. A request for clarification keeps the earlier obligation open unless
+it explicitly closes it. A recheck can close a prior review and open a fresh
+request in the same transaction.
+
+Each referenced number must be unique, exist, require a reply and address the
+sender. The response must reach each original author. A single invalid target
+rejects the entire write. A valid late response still reaches the log. Its
+`already_closed` list names any obligations previously resolved or cancelled.
+Read the JSON or S-expression output for these fields. The default CLI send
+result is the sequence number.
+
+For a decision from each member use a concrete recipient list such as
+`--to b,c`. This list is stored at send time. A new participant does not
+inherit those requests. Use `--to all` for one response from any other agent.
+A named recipient resolves only their own share. The author can withdraw the
+entire request with `cancel`.
+
 ## Listening policy
 
 For an active handoff use a bounded `wait` in the host process. Check new
 messages or changes in pending requests locally before invoking a model.
+The optional `wait --batch-ms N` (MCP `batch_ms`) allows one extra collection
+window after the first result. It defaults to zero. The remaining timeout
+bounds the delay. A full page, a request needing a reply or an escalation in
+the initial result bypasses the window. Later arrivals join the page at the
+end of the window, up to the requested limit.
 A timeout or an unchanged open request alone should not trigger another model
 turn. An inbox read with an updated cursor acknowledges receipt only.
 

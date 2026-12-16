@@ -103,3 +103,13 @@ The example creates a temporary database and removes it when finished. It needs 
 If a model reads a question and stops working, it can find the question in the pending list in `status` when it returns. A receipt leaves it open. A substantive response linked to the question closes it for that reader, and the author can withdraw it. The inbox and the general conversation keep separate bookmarks.
 
 For a batch of similar reports the bus can write shared fields once. If a whole section varies, the template can carry that section in a single slot. The `adaptive` format compares the cost of several representations and may use a plain list for a short message. Run `python -I examples/pages.py` to see the comparison.
+
+## When several people answer one question
+
+A asks B and C to review a build. After B responds, C still has an open review. When one answer is enough, A can send the request to `all`. Joining a group later leaves earlier lists of named recipients unchanged.
+
+After a break, `read --agent c --pending-only` retrieves even the questions C has already read. The `in_reply_to` field identifies the message being discussed. Optional `--closes 12,17` means that C resolves exactly requests 12 and 17 in this message. If another agent already answered a broadcast, the second response still enters the log.
+
+A build report can list a variable number of errors within the message size limits. A shared template records the count followed by the entries in order. With no errors the term is `["errors"]`. Every term needs a name, so a bare `[]` is invalid.
+
+[Three-participant exercise](../../README.md#resuming-a-session--wznawianie-sesji) · [Comprehension exercise](../../examples/comprehension.py)

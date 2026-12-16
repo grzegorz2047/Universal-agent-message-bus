@@ -57,6 +57,8 @@ Implementacja sprawdza wartości logiczne przed liczbami, ponieważ w Pythonie `
 
 Dodatkowe pole `t` przechowuje całe zwykłe poddrzewo jako jeden argument. Aby zaproponować takie pole, algorytm musi zobaczyć przynajmniej dwa kształty dziecka na tej samej pozycji i stały kształt co najmniej jednego sąsiedniego poddrzewa. Obowiązuje ten sam próg liczby przykładów. Do wektora wartości trafia całe dziecko zamiast jego pojedynczych liści. Dekoder sprawdza poprawność termu i wstawia go bez zmian. Poniższe rozumowanie o odwracalności obejmuje więc także zmienne poddrzewa.
 
+Pole sekwencji zastępuje ciąg dzieci o takim samym szablonie. Na przykład `["errors",["*",["error","s","n"]]]` koduje liczbę $k$, a po niej $k$ par złożonych z napisu i liczby. Licznik wyznacza dokładną liczbę zastosowań szablonu elementu. Dla $k=0$ dekoder przywraca pusty nazwany kontener. Dla $k+1$ odtwarza pierwszy element, a potem w ten sam sposób pozostałe $k$ elementów. Jedna reguła może zawierać co najwyżej jedno pole sekwencji. Znak gwiazdki jest zarezerwowany dla słowników.
+
 Gramatyka $G=(p_0,\ldots,p_{r-1})$ jest uporządkowaną listą różnych szablonów. Jeśli $\sigma(t)=p_j$, reguła może zastąpić term $t$ tablicą $[j,L(t)_1,\ldots,L(t)_m]$. Liczba na początku tablicy odróżnia regułę od zwykłego operatora. W pierwszym słowniku z demonstracji $j=0$.
 
 ```text
@@ -109,7 +111,7 @@ J(G,S)=h(G)+\sum_{t\in S}c(E_G(t))
 ```
 
 1. Posortuj dopuszczalne szablony malejąco według $s(p)c(p)$, gdzie $c(p)$ mierzy koszt zapisu szablonu. Remisy rozstrzyga kolejność leksykograficzna zapisów.
-2. Zacznij budowę nowej gramatyki od pustego słownika. Próbuj kolejno dodawać szablony z pierwszych 24 pozycji. Zachowuj tylko te, które ściśle zmniejszają $J(G,U)$. Zatrzymaj się po przyjęciu 12 reguł. Następnie przejdź po nich od końca i odrzuć każdą, której usunięcie nie zwiększa kosztu na zbiorze uczącym.
+2. Zacznij budowę nowej gramatyki od pustego słownika. Próbuj kolejno dodawać szablony z pierwszych 24 pozycji. Zachowuj tylko te, które zmieniają zapis co najmniej jednego drzewa uczącego i ściśle zmniejszają $J(G,U)$. Zapobiega to przyjęciu zbędnej reguły wyłącznie dlatego, że zmienił się koszt ciągu znaków identyfikatora wersji. Zatrzymaj się po przyjęciu 12 reguł. Następnie przejdź po nich od końca i odrzuć każdą, której usunięcie nie zwiększa kosztu na zbiorze uczącym.
 3. Na zbiorze $V$ porównaj kolejno gramatykę aktywną, pustą i nową. Wybierz najmniejszą wartość $J(G,V)$. W razie remisu pierwszeństwo ma wcześniejsza pozycja na tej liście.
 4. Zakoduj i odkoduj każdy przykład z całego okna przy użyciu wybranej gramatyki. Przed aktywacją wersji porównaj kanoniczne zapisy wyników z oryginałami.
 
@@ -164,3 +166,9 @@ python -I -m unittest discover -s tests -p test_symbolic.py -v
 Po demonstracji `history` wskazuje 64 obserwacje i jeden zablokowany wzorzec. Ostatnia automatyczna ocena opisuje drugą generację. Aktywny słownik uwzględnia późniejsze weto. Polecenie `decode` nadal zwraca pełny raport z próby 49. W ramach próby negatywnej zamień w ramce `"keep"` na `true`. Dekoder powinien odrzucić wartość o błędnym typie.
 
 [Przejrzyj testy](../../tests/test_symbolic.py) · [Skorzystaj z CLI i MCP](../../SYMBOLIC.md) · [Przeczytaj protokół agentów](../../PROTOCOL.md)
+
+## 7. Koszt całej odpowiedzi
+
+Niech $r$ oznacza koszt zwartego JSON w postaci kanonicznej, a $w$ koszt innego wariantu. W formacie adaptacyjnym różnica $r-w$ musi wynosić co najmniej 8 jednostek oraz co najmniej $0{,}05r$. Liczba bajtów UTF-8 nie może wzrosnąć. W pojedynczym wierszu `row1` pola mają stałe pozycje, dokładne wartości domyślne są odtwarzane, a pola dodatkowe przekazywane osobno. Koszt obejmuje także słownik, jeśli odbiorca go potrzebuje. Jest to oszacowanie, które może odbiegać od wyniku tokenizera konkretnego modelu.
+
+[Próba porównawcza](../../examples/comprehension.py) wykorzystuje 20 pytań. Dwaj czytelnicy otrzymują każde pytanie w różnych formatach. Ocenie podlegają odpowiedzi wraz z typami wartości i liczba użyć dekodera. Taki pomiar uzupełnia dowód odwracalności o sprawdzenie interpretacji przez model.

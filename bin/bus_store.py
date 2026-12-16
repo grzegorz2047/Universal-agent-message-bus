@@ -284,6 +284,16 @@ class BusStore:
             "CREATE INDEX IF NOT EXISTS idx_messages_from_seq ON messages(from_agent, seq)",
             "CREATE INDEX IF NOT EXISTS idx_messages_needs_reply ON messages(needs_reply, seq)",
             """
+            CREATE TABLE IF NOT EXISTS reply_closures (
+                response_seq INTEGER NOT NULL REFERENCES messages(seq),
+                request_seq INTEGER NOT NULL REFERENCES messages(seq),
+                scope TEXT NOT NULL,
+                already_closed INTEGER NOT NULL CHECK(already_closed IN (0,1)),
+                PRIMARY KEY(response_seq,request_seq)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_closures_request ON reply_closures(request_seq,scope)",
+            """
             CREATE TABLE IF NOT EXISTS reply_cancellations (
                 seq INTEGER PRIMARY KEY REFERENCES messages(seq),
                 cancelled_at TEXT NOT NULL
@@ -413,7 +423,8 @@ class BusStore:
             return
         if self.db_path.is_file():
             with self._read_conn() as conn:
-                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reply_cancellations'").fetchone():
+                if conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
+                                "name IN ('reply_cancellations','reply_closures')").fetchone()[0] == 2:
                     self._ready = True
                     return
         self.init()
@@ -598,6 +609,47 @@ class BusStore:
         updated = ENV_LINE_RE.sub(repl, body)
         return re.sub(r" {2,}", " ", updated).strip(), new_refs
 
+    @staticmethod
+    def _attach_closures(conn, messages):
+        """Keep old envelopes unchanged. Load optional fields in bounded batches."""
+        by_seq = {m["seq"]: m for m in messages}
+        keys = list(by_seq)
+        for start in range(0, len(keys), 500):
+            batch = keys[start:start + 500]
+            marks = ",".join("?" for _ in batch)
+            for response, request, duplicate in conn.execute(
+                f"SELECT response_seq,request_seq,already_closed FROM reply_closures "
+                f"WHERE response_seq IN ({marks}) ORDER BY response_seq,request_seq", batch
+            ):
+                msg = by_seq[response]
+                msg.setdefault("closes", []).append(request)
+                if duplicate:
+                    msg.setdefault("already_closed", []).append(request)
+        return messages
+
+    def _closure_targets(self, conn, sender, recipients, closes):
+        if closes is None:
+            return []
+        if not isinstance(closes, list) or not closes or any(
+                type(seq) is not int or not 0 < seq < 2**63 for seq in closes):
+            raise ValueError("closes must be a nonempty array of positive sequence numbers")
+        if len(set(closes)) != len(closes):
+            raise ValueError("duplicate sequence in closes")
+        opened = {item["seq"] for item in self._pending(conn, sender)}
+        targets = []
+        for seq in sorted(closes):
+            q = conn.execute("SELECT from_agent,to_agents,needs_reply FROM messages WHERE seq=?", (seq,)).fetchone()
+            if not q or not q["needs_reply"]:
+                raise ValueError(f"#{seq} is not a request requiring a reply")
+            addressed = [r.lower() for r in json.loads(q["to_agents"])]
+            if sender == q["from_agent"] or not common.is_addressed_to({"to": addressed}, sender):
+                raise ValueError(f"only a recipient may close #{seq}")
+            if not common.is_addressed_to({"to": recipients}, q["from_agent"]):
+                raise ValueError(f"the response must reach the author of #{seq}")
+            broadcast = not addressed or "all" in addressed or "*" in addressed
+            targets.append((seq, "*" if broadcast else sender, int(seq not in opened)))
+        return targets
+
     def send(
         self,
         *,
@@ -608,6 +660,7 @@ class BusStore:
         body: str,
         needs_reply: bool = False,
         in_reply_to: int | str | None = None,
+        closes: list[int] | None = None,
         refs: list[str] | None = None,
         verdict: str | None = None,
         confidence: float | None = None,
@@ -685,6 +738,9 @@ class BusStore:
         ts = timestamp or now_iso()
 
         with self._write_tx() as conn:
+            # Validate against the same snapshot used for insertion. A second
+            # legitimate response still commits, marked as already closed.
+            targets = self._closure_targets(conn, clean_sender, clean_to, closes)
             eff_max_turns = (
                 max_turns
                 if max_turns is not None
@@ -822,6 +878,9 @@ class BusStore:
                 ),
             )
             seq = int(cur.lastrowid)
+            if targets:
+                conn.executemany("INSERT INTO reply_closures(response_seq,request_seq,scope,already_closed) "
+                                 "VALUES (?,?,?,?)", [(seq, *target) for target in targets])
             learn = symbolic and grammar.observe(conn)
             if not resolved_trace:
                 resolved_trace = f"t-{seq}"
@@ -839,6 +898,8 @@ class BusStore:
 
             row = conn.execute("SELECT * FROM messages WHERE seq = ?", (seq,)).fetchone()
             msg = self._row_to_msg(row)
+            if targets:
+                self._attach_closures(conn, [msg])
 
         if learn:
             try:
@@ -876,6 +937,7 @@ class BusStore:
         include_self: bool = False,
         to_me_only: bool = False,
         needs_reply_only: bool = False,
+        pending_only: bool = False,
         topic: str | None = None,
         trace_id: str | None = None,
         act: str | None = None,
@@ -890,17 +952,27 @@ class BusStore:
             raise ValueError("update_cursor=True requires agent")
         if limit < 0:
             raise ValueError("limit must be nonnegative")
-        filtered = read_all or since is not None or topic or trace_id or act or needs_reply_only
+        if pending_only and not clean_agent:
+            raise ValueError("pending_only requires an agent")
+        filtered = read_all or since is not None or topic or trace_id or act or needs_reply_only or pending_only
         consume = update_cursor and not filtered
         with self._read_conn() as conn:
             conn.execute("BEGIN")
             cursor_seq = 0
-            if clean_agent and not read_all and since is None:
+            if clean_agent and not read_all and not pending_only and since is None:
                 row = conn.execute("SELECT last_seq,inbox_seq FROM cursors WHERE agent=?", (clean_agent,)).fetchone()
                 if row:
                     cursor_seq = row["inbox_seq" if to_me_only else "last_seq"]
             clauses = ["seq > ?"]
             params = [0 if read_all else (since if since is not None else cursor_seq)]
+            if pending_only:
+                pending = self._pending(conn, clean_agent)
+                if not pending:
+                    return []
+                # Only integer primary keys from this SQLite snapshot enter the
+                # list. Avoid the host variable limit on large inboxes.
+                ids = ",".join(str(int(item["seq"])) for item in pending)
+                clauses.append(f"seq IN ({ids})")
             if needs_reply_only:
                 clauses.append("needs_reply = 1")
             if topic:
@@ -925,11 +997,14 @@ class BusStore:
                 if clean_agent and to_me_only and not common.is_addressed_to({"to": json.loads(row["to_agents"])}, clean_agent):
                     continue
                 msgs.append(self._row_to_msg(row))
-                if (page or consume) and limit and len(msgs) == limit:
+                if (page or consume or pending_only) and limit and len(msgs) == limit:
                     break
+            if limit:
+                msgs = msgs[-limit:]
+            self._attach_closures(conn, msgs)
         if consume and scanned > cursor_seq:
             self.set_cursor(clean_agent, scanned, inbox=to_me_only)
-        return msgs[-limit:] if limit else msgs
+        return msgs
 
     def set_cursor(self, agent: str, last_seq: int, status: str = "idle", *, inbox: bool = False) -> None:
         self.ensure_initialized()
@@ -975,7 +1050,7 @@ class BusStore:
                         """,
                         (q, limit),
                     ).fetchall()
-                return [self._row_to_msg(r) for r in rows]
+                return self._attach_closures(conn, [self._row_to_msg(r) for r in rows])
             except sqlite3.OperationalError:
                 like = f"%{q}%"
                 if topic:
@@ -996,7 +1071,7 @@ class BusStore:
                         """,
                         (like, like, like, limit),
                     ).fetchall()
-                return [self._row_to_msg(r) for r in rows]
+                return self._attach_closures(conn, [self._row_to_msg(r) for r in rows])
 
     @contextlib.contextmanager
     def _waiting(self, agent: str | None):
@@ -1032,12 +1107,15 @@ class BusStore:
         update_cursor: bool = False,
         parent_pid: int | None = None,
         limit: int = 0,
+        batch_ms: int = 0,
     ) -> dict[str, Any]:
         """Low-latency adaptive SQLite watcher (wakes on new peer messages or resource lease release)."""
         self.ensure_initialized()
         clean_agent = common.validate_agent_name(agent, "agent") if agent else None
         if update_cursor and not clean_agent:
             raise ValueError("update_cursor=True requires agent")
+        if type(batch_ms) is not int or batch_ms < 0:
+            raise ValueError("batch_ms must be a nonnegative integer")
         if not clean_agent and since is None:
             with self._read_conn() as conn:
                 since = conn.execute("SELECT COALESCE(MAX(seq),0) FROM messages").fetchone()[0]
@@ -1059,6 +1137,16 @@ class BusStore:
                     update_cursor=False,
                 )
                 if msgs:
+                    # Opt-in collection window for non-urgent traffic. Never
+                    # hold an open transaction while another writer posts.
+                    if (batch_ms and (not limit or len(msgs) < limit)
+                            and not any(m["needs_reply"] or m["act"] == "esc" for m in msgs)):
+                        delay = min(batch_ms, (deadline - time.monotonic()) * 1000) / 1000
+                        if delay > 0:
+                            time.sleep(delay)
+                            msgs.extend(self.read(agent=clean_agent, since=msgs[-1]["seq"],
+                                                  to_me_only=to_me_only, page=True,
+                                                  limit=limit - len(msgs) if limit else 0))
                     if update_cursor and since is None:
                         with self._write_tx() as conn:
                             column = "inbox_seq" if to_me_only else "last_seq"
@@ -1331,10 +1419,12 @@ class BusStore:
             LEFT JOIN messages r ON r.in_reply_to=q.seq AND r.seq>q.seq
                 AND r.act IN ('ans','rev','ana','prop','esc')
                 AND r.from_agent!=q.from_agent
+                AND NOT EXISTS (SELECT 1 FROM reply_closures x WHERE x.response_seq=r.seq)
             WHERE q.needs_reply=1 AND q.from_agent!=?
               AND NOT EXISTS (SELECT 1 FROM reply_cancellations c WHERE c.seq=q.seq)
+              AND NOT EXISTS (SELECT 1 FROM reply_closures x WHERE x.request_seq=q.seq AND x.scope IN ('*',?))
             ORDER BY q.seq
-        """, (agent,))
+        """, (agent, agent))
         pending = []
         last_seq = None
         for row in rows:

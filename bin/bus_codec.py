@@ -95,6 +95,9 @@ def format_sexp_message(msg: dict[str, Any]) -> str:
     if irt is not None and str(irt) not in ("", "-"):
         parts.append(f":re {irt}")
 
+    for key in ("closes", "already_closed"):
+        if msg.get(key):
+            parts.append(f":{key} (" + " ".join(map(str, msg[key])) + ")")
     parts.append(":r+" if msg.get("needs_reply") else ":r-")
 
     topic = msg.get("topic") or ""
@@ -167,6 +170,9 @@ def format_compact_line(msg: dict[str, Any]) -> str:
     nr = "r+" if msg.get("needs_reply") else "r-"
     irt = msg.get("in_reply_to")
     irt_part = f" re:{irt}" if irt is not None and str(irt) not in ("", "-") else ""
+    for key in ("closes", "already_closed"):
+        if msg.get(key):
+            irt_part += f" {key}:" + ",".join(map(str, msg[key]))
     verdict = (msg.get("verdict") or "").strip().upper()
     v_part = f" [{verdict}]" if verdict and verdict != "NONE" else ""
     ver_part = " ver!" if msg.get("verified") else ""
@@ -195,6 +201,9 @@ def format_markdown_message(msg: dict[str, Any]) -> str:
         timestamp=str(msg.get("timestamp") or msg.get("created_at") or ""),
     )
     extra_lines: list[str] = []
+    for key in ("closes", "already_closed"):
+        if msg.get(key):
+            extra_lines.append(f"{key}: {json.dumps(msg[key])}")
     if msg.get("act"):
         extra_lines.append(f"act: {msg['act']}")
     if msg.get("trace_id"):

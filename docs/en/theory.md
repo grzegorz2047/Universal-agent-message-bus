@@ -57,6 +57,8 @@ The implementation checks booleans before numbers because Python treats `bool` a
 
 The additional slot `t` captures a complete ordinary subtree as one argument. To propose it the learner observes at least two shapes at one child position with another structured sibling held fixed. The same support threshold applies. For this slot the leaf vector contains the entire child in place of its individual leaves. The decoder validates it as a term and inserts it unchanged. This extends the reconstruction argument below to varying subtrees.
 
+A sequence slot replaces a run of children with the same template. For example, `["errors",["*",["error","s","n"]]]` emits the count $k$ followed by $k$ pairs of a string and a number. The count determines exactly how many times the decoder applies the item template. For $k=0$ it restores the named empty container. For $k+1$ it reconstructs the first entry and consumes the remaining $k$ entries by the same rule. A rule contains at most one sequence slot. Its marker is reserved for dictionaries.
+
 A grammar $G=(p_0,\ldots,p_{r-1})$ is an ordered list of distinct templates. If $\sigma(t)=p_j$, a production can replace $t$ with $[j,L(t)_1,\ldots,L(t)_m]$. The numeric head distinguishes a production from an ordinary operator. In the first demo dictionary, $j=0$.
 
 ```text
@@ -109,7 +111,7 @@ J(G,S)=h(G)+\sum_{t\in S}c(E_G(t))
 ```
 
 1. Rank eligible shapes by decreasing $s(p)c(p)$, where $c(p)$ measures the serialized shape. Break ties by the serialized text.
-2. Start a new candidate at the empty grammar. Try appending each of the top 24 shapes in order. Keep an addition only when it strictly decreases $J(G,U)$. Stop at 12 rules. Visit the retained rules in reverse order and remove each one whose removal does not increase training cost.
+2. Start a new candidate at the empty grammar. Try appending each of the top 24 shapes in order. Keep an addition only when it changes at least one packed training tree and strictly decreases $J(G,U)$. This avoids rewarding a redundant rule for an accidental change in the cost of the version string. Stop at 12 rules. Visit the retained rules in reverse order and remove each one whose removal does not increase training cost.
 3. Compare the active grammar, the empty grammar and the candidate on $V$. Choose the smallest $J(G,V)$, breaking ties in that order.
 4. Encode and decode every sample with the winner. Compare the canonical serializations before publishing the version.
 
@@ -164,3 +166,9 @@ python -I -m unittest discover -s tests -p test_symbolic.py -v
 After the demo, `history` reports 64 observations and one blocked shape. The last automatic evaluation describes generation two. The active dictionary reflects the later veto. The decode command still returns the complete benchmark above. To test a negative case, replace `"keep"` by `true` in the frame. The decoder must reject the type mismatch.
 
 [Inspect the tests](../../tests/test_symbolic.py) · [Use the CLI and MCP tools](../../SYMBOLIC.md) · [Read the agent protocol](../../PROTOCOL.md)
+
+## 7. Evaluate the complete response
+
+Let $r$ be the estimated cost of compact canonical JSON and $w$ the estimated cost of an alternative. The adaptive codec requires $r-w$ to be at least both 8 and $0.05r$, with no increase in UTF-8 bytes. The single-row candidate `row1` uses fixed positions, restores exact defaults and carries additional fields separately. The comparison includes any dictionary needed by the reader. These estimates can differ from a provider's tokenizer.
+
+The [paired exercise](../../examples/comprehension.py) compares independent readers using the same 20 questions in opposite formats. Score exact typed answers and record decoder use separately. Reversible encoding alone cannot measure interpretation by a model.

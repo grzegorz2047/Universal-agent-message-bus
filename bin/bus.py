@@ -129,6 +129,7 @@ def cmd_send(args: argparse.Namespace) -> int:
             body=body,
             needs_reply=needs_reply,
             in_reply_to=args.in_reply_to,
+            closes=[int(n) for n in args.closes.split(",")] if args.closes is not None else None,
             refs=_split_csv(args.refs),
             verdict=args.verdict,
             confidence=args.confidence,
@@ -194,6 +195,7 @@ def cmd_read(args: argparse.Namespace) -> int:
             include_self=args.include_self,
             to_me_only=args.to_me_only,
             needs_reply_only=args.needs_reply_only,
+            pending_only=args.pending_only,
             topic=args.topic,
             trace_id=args.trace_id,
             act=args.act,
@@ -223,6 +225,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
             timeout=args.timeout,
             update_cursor=args.update_cursor,
             parent_pid=args.parent_pid,
+            batch_ms=args.batch_ms,
             limit=args.limit,
         )
     except ValueError as exc:
@@ -449,6 +452,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--act", "--kind", dest="act", required=True, help="req|rev|ans|ana|prop|stat|fyi|ack|esc (or v1 kind)")
     sp.add_argument("--topic", required=True)
     sp.add_argument("--in-reply-to", default=None)
+    sp.add_argument("--closes", help="Exact comma-separated request numbers to resolve instead of inferring from parent")
     sp.add_argument("--needs-reply", default="false")
     sp.add_argument("--refs", default="")
     sp.add_argument("--verdict", default=None, help="ACCEPT|REVISE|BLOCKED|GO|NO_GO|NONE")
@@ -488,7 +492,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--all", dest="read_all", action="store_true")
     sp.add_argument("--include-self", action="store_true")
     sp.add_argument("--to-me-only", action="store_true")
-    sp.add_argument("--needs-reply-only", action="store_true")
+    sp.add_argument("--needs-reply-only", action="store_true", help="Filter on the original needs_reply flag")
+    sp.add_argument("--pending-only", action="store_true", help="Show open requests for this agent independently of cursors")
     sp.add_argument("--topic", default=None)
     sp.add_argument("--trace-id", default=None)
     sp.add_argument("--act", default=None)
@@ -504,6 +509,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--agent", default=None)
     sp.add_argument("--since", type=int, default=None)
     sp.add_argument("--to-me-only", action="store_true")
+    sp.add_argument("--batch-ms", type=int, default=0, help="Optional collection window for non-urgent messages")
     sp.add_argument("--on-lease-free", default=None, help="Also wake when this resource lease is released")
     sp.add_argument("--min-interval", type=float, default=0.2)
     sp.add_argument("--max-interval", type=float, default=2.0)

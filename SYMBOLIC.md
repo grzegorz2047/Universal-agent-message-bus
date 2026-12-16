@@ -101,6 +101,32 @@ Never infer a version from a bare numeric array. A peer on a separate bus can
 request the canonical term instead. The hash identifies content and provides
 no authentication.
 
+## Lists of repeated terms
+
+A template can contain one homogeneous sequence. For example, the following
+rule encodes a list of zero or more points. The `*` marker is reserved for
+templates and occupies the only child position of the list operator.
+
+```json
+["points",["*",["point","n","s"]]]
+```
+
+With rule index 0 the term `["points",["point",1,"x"],["point",3,"y"]]`
+packs as `[0,2,1,"x",3,"y"]`. The first argument after the rule number
+specifies the count. The decoder consumes the item slots for each repetition in
+order. Zero is valid. Use a named term such as `["errors"]` or `["decoded"]` for an empty collection.
+A bare `[]` has no operator and is invalid inside a symbolic term. Ordinary JSON
+files such as the exercise answers can contain empty arrays.
+Negative, fractional and boolean counts, nested sequence
+markers, extra data and expansions beyond the node budget are rejected.
+
+The learner considers different nonempty lengths sharing an item shape and
+checks the savings against the same validation window. A learned pattern can
+also match an empty list. A mixed list cannot use this production. The codec
+can still use other rules or the full term. A new rule must change the packed
+representation of a training example to prevent spurious savings from a
+different dictionary checksum alone.
+
 ## Evolution and feedback
 
 1. A successful symbolic send contributes one canonical term to the bus.
@@ -209,10 +235,32 @@ python -I bin/bus.py read --dir .agent-bus --agent b --to-me-only --format adapt
 python -I examples/pages.py
 ```
 
-The response is a JSON array or a versioned object. The candidates are the
+The response is a JSON array, a tagged single row or a versioned object. The candidates are the
 original compact array, a page without productions, a page with productions
-and, for a known dictionary, an array with framed bodies. The lowest estimated
-cost wins. An empty inbox returns `[]`. Every candidate keeps all envelope fields.
+and, for a known dictionary, an array with framed bodies. For a single
+message the codec also tries a `row1` array. The lowest estimated cost wins
+only when it saves at least 5% and at least eight units of the lexical estimate
+relative to compact JSON, without increasing the UTF-8 byte count. Otherwise
+the original array wins. Mixed key sets fall back to the original array so
+optional metadata survives. An empty inbox returns `[]`.
+
+The order for a tagged single message is fixed.
+
+```text
+["row1",seq,timestamp,from,to,act,kind,trace_id,step_budget,topic,dialect,body,extras]
+```
+
+The body is a string. A cached frame starts with `@ID`. Merge the following
+defaults with the `extras` object, then add the positional fields. The decoder
+rejects collisions between extras and positional fields. Every other extension,
+including explicit closures, survives. Defaults compare by serialized JSON type.
+
+```json
+{"in_reply_to":null,"needs_reply":false,"refs":[],"verdict":"","confidence":null,"verified":false,"assumptions":[],"unknowns":[],"blob_refs":[],"legacy_filename":null}
+```
+
+Upgrade the reader before enabling this version of adaptive output. Older
+arrays and version 1 pages remain decodable. Plain `json` preserves named fields.
 
 A page has `page: 1`, a `common` object with shared metadata, a `fields` array of
 other keys and a `rows` array. Zip each row with the fields and merge with
@@ -229,3 +277,26 @@ call `bus_pages.decode(text, lookup)`, where `lookup(version)` returns a
 `Grammar`. Cached arrays may contain versioned frames. Cold responses are
 self-contained. For a reproducible cost comparison run `examples/pages.py
 --samples` and tokenize each decoded string independently.
+
+## Paired comprehension pilot
+
+```sh
+python -I examples/comprehension.py generate pilot
+python -I examples/comprehension.py score pilot
+```
+
+Run the first command with a new directory name. Give `A.txt` and `B.txt`
+to separate readers. Each sees 10 full terms and 10 frames with a dictionary.
+Each question appears in the other format for the other reader. Ask for
+independent answers in the original order, without reading the generator or
+using scripts to solve the questions. Record any decoder calls by item number.
+Store each response as `A.json` or `B.json` with an `answers` array of 20 JSON
+values and a `decoded` array of item numbers, empty when unused. Then run the
+second command. The score compares serialized values so booleans, numbers,
+strings and null remain distinct.
+
+This small paired exercise measures fact extraction with a visible dictionary.
+It does not establish equal performance for longer conversations, unfamiliar
+templates or other readers. Use new questions and independent sessions before
+generalizing. For a cost comparison, count the encoded input including the
+dictionary and any decoder calls separately from the answer tokens.

@@ -165,9 +165,14 @@ class SessionTests(unittest.TestCase):
         self.assertLess(lang.estimate(cold), lang.estimate(lang.dump(rows)))
         self.assertEqual(bus_pages.encode([], g), "[]")
         self.assertEqual(bus_pages.decode(bus_pages.encode(rows[:1], g)), rows[:1])
-        self.assertEqual(bus_pages.encode(rows[:1], g), lang.dump(rows[:1]))
+        # Legacy single-message arrays remain readable. The new row removes
+        # exact default values and includes extensions only when present.
+        self.assertEqual(bus_pages.decode(lang.dump(rows[:1])), rows[:1])
+        self.assertEqual(json.loads(bus_pages.encode(rows[:1], g))[0], "row1")
         single = bus_pages.encode(rows[:1], g, g.version)
-        self.assertTrue(json.loads(single)[0]["body"].startswith("@"))
+        self.assertEqual(json.loads(single)[0], "row1")
+        self.assertTrue(json.loads(single)[-2].startswith("@"))
+        self.assertLess(len(single), len(lang.dump(rows[:1])) // 2)
         self.assertEqual(bus_pages.decode(single, lambda v: g), rows[:1])
         for key, bad in [("rules", []), ("fields", ["body", "body"]), ("rows", [[1]]), ("page", 9)]:
             obj = json.loads(cold)
