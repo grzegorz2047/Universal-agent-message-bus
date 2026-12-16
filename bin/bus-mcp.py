@@ -23,6 +23,8 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bus_codec as codec
 import bus_common as common
+import bus_grammar as grammar
+import bus_hybrid as hybrid
 import bus_store as store_mod
 
 SERVER_NAME = "universal-agent-message-bus"
@@ -43,6 +45,13 @@ TOOLS: list[dict[str, Any]] = [
                 "format": {"type": "string", "enum": ["sexp", "json"], "default": "sexp"},
             },
         },
+    },
+    {
+        "name": "bus_cancel",
+        "description": "Withdraw a request written by the configured server identity. Keeps history.",
+        "inputSchema": {"type": "object", "properties": {
+            "seq": {"type": "integer", "minimum": 1}
+        }, "required": ["seq"], "additionalProperties": False},
     },
     {
         "name": "bus_send",
@@ -66,6 +75,9 @@ TOOLS: list[dict[str, Any]] = [
                 "topic": {"type": "string", "description": "Short topic slug (auto-normalized to kebab-case)."},
                 "body": {"type": "string", "description": "Concise factual body (plain text or sexp AST)."},
                 "needs_reply": {"type": "boolean", "default": False},
+                "closes": {"type": "array", "items": {"type": "integer", "minimum": 1},
+                           "minItems": 1, "uniqueItems": True,
+                           "description": "Explicitly resolve only these requests. Requires the configured recipient identity."},
                 "in_reply_to": {"type": ["integer", "string", "null"], "description": "Parent seq number if replying."},
                 "refs": {"type": "array", "items": {"type": "string"}, "description": "File:line, commit SHAs, seqs, or @blob refs."},
                 "verdict": {"type": "string", "enum": ["", "NONE", "ACCEPT", "REVISE", "BLOCKED", "GO", "NO_GO"]},
@@ -73,7 +85,9 @@ TOOLS: list[dict[str, Any]] = [
                 "verified": {"type": "boolean", "default": False, "description": "True if backed by actual tool/test execution."},
                 "assumptions": {"type": "array", "items": {"type": "string"}},
                 "unknowns": {"type": "array", "items": {"type": "string"}},
-                "dialect": {"type": "string", "enum": ["text", "sexp", "md"], "default": "text"},
+                "dialect": {"type": "string", "enum": ["text", "sexp", "md", "symbolic", "hybrid"], "default": "text",
+                            "description": "symbolic accepts a JSON array [operator,...args] or a versioned frame. Hybrid marks report lines with !decision or !goal, !ask, !blocker, !conflict, !unknown (use - for none), optionally !metric, !condition and !ref."},
+                "auto_dedup_env": {"type": "boolean", "default": True},
                 "blob_payload": {"type": "string", "description": "Optional large config/log/diff to store deduplicated as @blob:<id>."},
                 "blob_kind": {"type": "string", "default": "text"},
                 "blob_label": {"type": "string", "default": ""},
@@ -87,8 +101,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "bus_read",
         "description": (
-            "Read unread or filtered messages from the bus. Defaults to compact `sexp` wire format "
-            "to minimize token cost and atomically advances the reader's cursor when update_cursor=true."
+            "Read messages. symbolic and adaptive preview oldest-first pages. Adaptive pages decode "
+            "via bus_grammar decode-page. Only unfiltered reads can advance the chosen inbox or feed."
         ),
         "inputSchema": {
             "type": "object",
@@ -99,12 +113,15 @@ TOOLS: list[dict[str, Any]] = [
                 "include_self": {"type": "boolean", "default": False},
                 "to_me_only": {"type": "boolean", "default": True},
                 "needs_reply_only": {"type": "boolean", "default": False},
+                "pending_only": {"type": "boolean", "default": False,
+                                 "description": "Preview current open requests for this agent across both cursors."},
                 "topic": {"type": "string"},
                 "trace_id": {"type": "string"},
                 "act": {"type": "string"},
                 "limit": {"type": "integer", "default": 20},
-                "update_cursor": {"type": "boolean", "default": True},
-                "format": {"type": "string", "enum": ["sexp", "compact", "md", "json"], "default": "sexp"},
+                "update_cursor": {"type": "boolean", "description": "Defaults to false for symbolic and adaptive previews. Hybrid is always preview-only. Other formats default to true."},
+                "known_version": {"type": "string", "description": "Adaptive dictionary ID already cached"},
+                "format": {"type": "string", "enum": ["sexp", "compact", "md", "json", "symbolic", "adaptive", "hybrid"], "default": "sexp"},
             },
         },
     },
@@ -120,12 +137,21 @@ TOOLS: list[dict[str, Any]] = [
                 "agent": {"type": "string"},
                 "since": {"type": "integer"},
                 "to_me_only": {"type": "boolean", "default": True},
+                "batch_ms": {"type": "integer", "minimum": 0, "default": 0},
                 "on_lease_free": {"type": "string", "description": "Also wake up if this resource lease becomes free."},
                 "timeout": {"type": "number", "default": 60.0},
                 "update_cursor": {"type": "boolean", "default": False},
-                "format": {"type": "string", "enum": ["sexp", "compact", "json"], "default": "sexp"},
+                "known_version": {"type": "string", "description": "Adaptive dictionary ID already cached"},
+                "limit": {"type": "integer", "minimum": 0, "default": 0},
+                "format": {"type": "string", "enum": ["sexp", "compact", "md", "json", "symbolic", "adaptive", "hybrid"], "default": "sexp"},
             },
         },
+    },
+    {
+        "name": "bus_sections",
+        "description": "Retrieve exact sections from a hybrid preview, or the full source. Batch selectors such as ['7:s2,s3','8:*','9:?literal']. Search matches whole sections containing the text. No cursor changes.",
+        "inputSchema": {"type": "object", "required": ["items"], "properties": {
+            "items": {"type": "array", "minItems": 1, "items": {"type": "string"}}}},
     },
     {
         "name": "bus_search",
@@ -136,7 +162,7 @@ TOOLS: list[dict[str, Any]] = [
                 "query": {"type": "string", "description": "FTS5 query string (words, phrases, prefix*)."},
                 "topic": {"type": "string"},
                 "limit": {"type": "integer", "default": 15},
-                "format": {"type": "string", "enum": ["sexp", "compact", "md", "json"], "default": "compact"},
+                "format": {"type": "string", "enum": ["sexp", "compact", "md", "json", "hybrid"], "default": "compact"},
             },
             "required": ["query"],
         },
@@ -201,9 +227,41 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["action"],
         },
     },
+    {
+        "name": "bus_grammar",
+        "description": (
+            "Inspect and evolve symbolic terms. show returns typed templates (n number, s string, b bool, z null, t uncoded subtree). "
+            "A frame @ID [rule,...leaves] uses a zero-based rule and depth-first leaves. "
+            "Use decode before acting on unfamiliar frames. preview is read-only. evolve may activate validated rules. "
+            "For feedback supply version, rule and result. A fail retires that rule unless pinned."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["show", "history", "preview", "evolve", "encode", "decode", "decode-page", "feedback"]},
+                "version": {"type": "string", "description": "Grammar ID for show, encode or feedback"},
+                "rule": {"type": "integer", "minimum": 0},
+                "result": {"type": "string", "enum": ["ok", "fail"]},
+                "body": {"type": "string", "description": "JSON term, frame or adaptive page for decode-page"},
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 RESOURCES: list[dict[str, Any]] = [
+    {
+        "uri": "bus://hybrid",
+        "name": "Hybrid report language",
+        "description": "Marked facts, evidence, and partial reads of technical reports.",
+        "mimeType": "text/markdown",
+    },
+    {
+        "uri": "bus://symbolic",
+        "name": "Symbolic Language Specification",
+        "description": "Terms, learned productions, version handling and feedback.",
+        "mimeType": "text/markdown",
+    },
     {
         "uri": "bus://protocol",
         "name": "Bus Protocol Specification",
@@ -278,6 +336,25 @@ class BusMCPServer:
 
     def call_tool(self, name: str, args: dict[str, Any]) -> tuple[str, bool]:
         try:
+            if name == "bus_grammar":
+                action = str(args["action"])
+                if action not in ("show", "history", "preview", "evolve", "encode", "decode", "decode-page", "feedback"):
+                    raise ValueError("unsupported grammar action")
+                result = grammar.command(self.store, action, body=args.get("body"), version=args.get("version"),
+                                         rule=args.get("rule"), agent=self._resolve_agent(None), result=args.get("result"))
+                if "body" in result:
+                    return result["body"], False
+                return json.dumps(result, ensure_ascii=False, separators=(",", ":")), False
+
+            if name == "bus_cancel":
+                author = self._resolve_agent(None)
+                if not author or "agent" in args:
+                    raise ValueError("bus_cancel requires a server identity and accepts no agent override")
+                if type(args["seq"]) is not int or args["seq"] < 1:
+                    raise ValueError("expected a positive sequence number")
+                result = self.store.cancel(agent=author, seq=args["seq"])
+                return json.dumps(result), False
+
             if name == "bus_status":
                 agent = self._resolve_agent(args.get("agent"))
                 snap = self.store.status(agent=agent)
@@ -290,6 +367,11 @@ class BusMCPServer:
                 sender = self._resolve_agent(args.get("from"))
                 if not sender:
                     return "error: 'from' agent is required (or pass --agent / BUS_FROM)", True
+                identity = self._resolve_agent(None)
+                if identity and sender != identity and args.get("in_reply_to") is not None:
+                    raise ValueError("a reply must use the configured server identity")
+                if "closes" in args and (sender != identity or args["closes"] is None):
+                    raise ValueError("closes requires the configured server identity and a list of request numbers")
                 recipients = self._resolve_recipients(sender, args.get("to"))
                 msg = self.store.send(
                     sender=sender,
@@ -299,6 +381,7 @@ class BusMCPServer:
                     body=str(args.get("body", "")),
                     needs_reply=bool(args.get("needs_reply", False)),
                     in_reply_to=args.get("in_reply_to"),
+                    closes=args.get("closes"),
                     refs=args.get("refs") or [],
                     verdict=args.get("verdict"),
                     confidence=args.get("confidence"),
@@ -306,6 +389,7 @@ class BusMCPServer:
                     assumptions=args.get("assumptions") or [],
                     unknowns=args.get("unknowns") or [],
                     dialect=str(args.get("dialect", "text")),
+                    auto_dedup_env=bool(args.get("auto_dedup_env", True)),
                     blob_payload=args.get("blob_payload"),
                     blob_kind=str(args.get("blob_kind", "text")),
                     blob_label=str(args.get("blob_label", "")),
@@ -315,11 +399,16 @@ class BusMCPServer:
                 fmt = args.get("format", "sexp")
                 if fmt == "json":
                     return json.dumps(msg, ensure_ascii=False, indent=2), False
+                if msg["dialect"] == "hybrid":
+                    return f"(sent :seq {msg['seq']} :tr {msg['trace_id']} :b {msg['step_budget']})", False
                 return f"(sent :seq {msg['seq']} :tr {msg['trace_id']} :b {msg['step_budget']})\n{codec.format_sexp_message(msg)}", False
 
             if name == "bus_read":
                 agent = self._resolve_agent(args.get("agent"))
-                update_cursor = bool(args.get("update_cursor", True)) and (agent is not None)
+                symbolic = args.get("format") in ("symbolic", "adaptive")
+                preview = args.get("format") == "hybrid"
+                hybrid.check_cursor(args.get("format"), args.get("update_cursor"))
+                update_cursor = bool(args.get("update_cursor", not (symbolic or preview))) and agent is not None
                 msgs = self.store.read(
                     agent=agent,
                     since=args.get("since"),
@@ -327,22 +416,32 @@ class BusMCPServer:
                     include_self=bool(args.get("include_self", False)),
                     to_me_only=bool(args.get("to_me_only", True)),
                     needs_reply_only=bool(args.get("needs_reply_only", False)),
+                    pending_only=bool(args.get("pending_only", False)),
                     topic=args.get("topic"),
                     trace_id=args.get("trace_id"),
                     act=args.get("act"),
                     limit=int(args.get("limit", 20)),
                     update_cursor=update_cursor,
+                    page=symbolic or preview,
                 )
+                if preview:
+                    return hybrid.render(self.store, msgs), False
+                if symbolic:
+                    return grammar.render(self.store, msgs, adaptive=args["format"] == "adaptive",
+                                          known_version=args.get("known_version")), False
                 return self._format_messages(msgs, args.get("format", "sexp")), False
 
             if name == "bus_wait":
                 agent = self._resolve_agent(args.get("agent"))
+                hybrid.check_cursor(args.get("format"), args.get("update_cursor"))
                 res = self.store.wait(
                     agent=agent,
                     since=args.get("since"),
                     to_me_only=bool(args.get("to_me_only", True)),
                     on_lease_free=args.get("on_lease_free"),
+                    batch_ms=args.get("batch_ms", 0),
                     timeout=float(args.get("timeout", 60.0)),
+                    limit=int(args.get("limit", 0)),
                     update_cursor=bool(args.get("update_cursor", False)),
                 )
                 fmt = args.get("format", "sexp")
@@ -352,7 +451,15 @@ class BusMCPServer:
                     return f"(wait :woke false :reason {res['reason']})", False
                 if res["reason"] == "lease_free":
                     return f"(wait :woke true :reason lease_free :resource {res['resource']})", False
+                if fmt == "hybrid":
+                    return hybrid.render(self.store, res["messages"]), False
+                if fmt in ("symbolic", "adaptive"):
+                    return grammar.render(self.store, res["messages"], adaptive=fmt == "adaptive",
+                                          known_version=args.get("known_version")), False
                 return self._format_messages(res["messages"], fmt), False
+
+            if name == "bus_sections":
+                return hybrid.sections(self.store, args["items"]), False
 
             if name == "bus_search":
                 msgs = self.store.search(
@@ -360,6 +467,8 @@ class BusMCPServer:
                     limit=int(args.get("limit", 15)),
                     topic=args.get("topic"),
                 )
+                if args.get("format") == "hybrid":
+                    return hybrid.render(self.store, msgs), False
                 return self._format_messages(msgs, args.get("format", "compact")), False
 
             if name == "bus_lease":
@@ -454,11 +563,13 @@ class BusMCPServer:
             return json.dumps({"error": "invalid_request", "message": str(exc)}, ensure_ascii=False), True
 
     def read_resource(self, uri: str) -> tuple[str, str]:
-        if uri == "bus://protocol":
-            local_proto = self.store.bus_dir / "PROTOCOL.md"
-            repo_proto = Path(__file__).resolve().parent.parent / "PROTOCOL.md"
+        documents = {"bus://protocol": "PROTOCOL.md", "bus://symbolic": "SYMBOLIC.md", "bus://hybrid": "HYBRID.md"}
+        if uri in documents:
+            filename = documents[uri]
+            local_proto = self.store.bus_dir / filename
+            repo_proto = Path(__file__).resolve().parent.parent / filename
             target = local_proto if local_proto.is_file() else repo_proto
-            text = target.read_text(encoding="utf-8") if target.is_file() else "PROTOCOL.md not found"
+            text = target.read_text(encoding="utf-8") if target.is_file() else f"{filename} not found"
             return text, "text/markdown"
         if uri == "bus://status":
             return codec.format_sexp_status(self.store.status(agent=self.default_agent)), "text/plain"

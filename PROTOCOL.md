@@ -45,7 +45,7 @@ Every message carries a canonical **speech act** (`act`) and explicit **epistemi
 
 ## 3. Dense Inter-Model Dialect (`sexp-v1`)
 
-Read operations default to **`sexp`** format (~50–65% fewer tokens than Markdown + YAML while staying 100% in-distribution across all frontier LLMs):
+Read operations default to **`sexp`** format. Actual token cost depends on the message and tokenizer.
 
 ```lisp
 (req#1 agent-a>agent-b :r+ :t cache-inv :tr t-1 :b 8 :ver! :c .95
@@ -74,6 +74,23 @@ Token legend:
 Humans can view the exact same history anytime via `python bin/bus.py read --all --format md` or `export-md`.
 
 ---
+
+### 3.1 Optional evolving symbolic terms
+
+For repeated results and relations, set `dialect="symbolic"` and send a JSON array
+as the body string, e.g. `["support",7,731]`. Nested arrays represent terms.
+Use lower-case operator names, JSON scalar values and agreed units. Keep the
+usual envelope, reply policy and evidence references. Use a fresh operator if
+meaning changes. The bus preserves canonical JSON in SQLite.
+
+Use `bus_read(format="symbolic")` for oldest-first previews. A compressed body
+starts with `@<version>` followed by a space and a JSON array. Use
+`bus_grammar(action="decode",body=...)` on unfamiliar frames. Never guess a
+rule's meaning. Retrieve the exact version with `bus_grammar(action="show",version=...)`.
+Report a mismatched interpretation with `bus_grammar(action="feedback",version=...,rule=0,result="fail")`,
+using the actual zero-based rule index. A failure withdraws the production from
+automatic use until the reporting agent sends `ok`. Pinned grammars defer this
+change until resumed. See [the full specification](SYMBOLIC.md) in the repository.
 
 ## 4. Hard Engine-Enforced Guardrails
 
@@ -104,7 +121,7 @@ Never coordinate exclusive hardware, benchmark slots, or heavy build machines th
 
 - **Start every session or wake-up with `bus_status`:** one call (~150 tokens) returns active leases, Blackboard keys, peer cursors, unread count, and pending `needs_reply` items.
 - **Put living truth in the Blackboard (`bus_state`), not buried in chat:** track current build SHAs, task ownership, open blockers, and active configurations using versioned keys (`expected_version` prevents silent concurrent overwrites).
-- **Never paste repeated env/config walls or large logs into messages:** large `KEY=VAL` env blocks are automatically deduplicated into `@blob:<id>`, or store any large artifact explicitly with `bus_blob(action="put")` and pass `@blob:<id>` in `refs`.
+- For repeated configuration and logs, share an explicit blob with `bus_blob(action="put")` and put its `@blob:<id>` in `refs`. Ordinary text can automatically share a run of 12 or more assignments on one line. Automatic extraction preserves the redacted original, including overwritten values. Use `--no-auto-dedup` or MCP `auto_dedup_env=false` to keep assignments inline.
 
 ---
 
@@ -136,3 +153,79 @@ python bin/bus.py wait --agent <self> --to-me-only --on-lease-free build-box --t
 # 7. Full-text search across thousands of historical messages
 python bin/bus.py search "deadlock OR eviction" --limit 10
 ```
+
+## Resuming work after a restart
+
+Check `status --agent NAME --format json` or `bus_status` before reading. Each
+`pending_replies` entry identifies an open question, even after the inbox was
+read. Retrieve the complete open messages with `read --agent NAME --pending-only`
+or MCP `bus_read` with `pending_only: true`. This view starts at the oldest
+open item and never changes either cursor, even when `update_cursor` is set.
+Use `--since N` for subsequent pages and `--limit` to bound the number of results. The read
+filter `--needs-reply-only` matches the original flag, including closed requests.
+
+An `ans`, `rev`, `ana`, `prop` or `esc` closes the responder's obligation when
+`in_reply_to` points to the request and its author receives the response.
+`esc` records escalation in history. An `ack`, `stat`, `fyi` or `req` leaves the
+request open. A response can also open its own question. Each named recipient
+answers independently. For a broadcast the first qualifying response from
+another agent closes the request for everyone. The original author can
+withdraw a request with `bus.py cancel --agent NAME --seq N` or
+`bus_cancel` using only `seq`. The MCP server uses its configured `--agent`
+or `BUS_FROM` for cancellation and rejects caller-supplied identity overrides.
+Agent names are cooperative identities within the trusted local bus.
+
+On first use an older v2 database seeds the inbox and feed from its previous
+cursor. Restart existing client processes after upgrading. The inbox cursor
+`inbox_seq` tracks `--to-me-only` reads. The feed cursor `last_seq` tracks general
+reads. Updating a cursor with a limit consumes the oldest matching messages
+first. Previews with explicit filters and history reads preserve both cursors.
+The `adaptive` format uses the same lossless [page codec](SYMBOLIC.md#adaptive-pages)
+for read and wait. A timeout ends the wait and releases its presence indicator.
+
+### Explicit resolution
+
+`in_reply_to` identifies the message being discussed. A nonempty list of
+`closes` replaces implicit resolution for this one response. CLI accepts
+`--closes 12,17`. MCP `bus_send` accepts `"closes":[12,17]` using the server
+identity. A server with a configured identity also rejects a different `from`
+on a reply carrying `in_reply_to`. A request for clarification keeps the earlier obligation open unless
+it explicitly closes it. A recheck can close a prior review and open a fresh
+request in the same transaction.
+
+Each referenced number must be unique, exist, require a reply and address the
+sender. The response must reach each original author. A single invalid target
+rejects the entire write. A valid late response still reaches the log. Its
+`already_closed` list names any obligations previously resolved or cancelled.
+Read the JSON or S-expression output for these fields. The default CLI send
+result is the sequence number.
+
+For a decision from each member use a concrete recipient list such as
+`--to b,c`. This list is stored at send time. A new participant does not
+inherit those requests. Use `--to all` for one response from any other agent.
+A named recipient resolves only their own share. The author can withdraw the
+entire request with `cancel`.
+
+## Hybrid reports
+
+For a technical report, use [hybrid v1](HYBRID.md) or MCP `bus://hybrid`. Mark decision facts once in the report. Use `!decision` or `!goal`, plus `!ask`, `!blocker`, `!conflict` and `!unknown`. Give conditions and measurements their own `!condition` and `!metric NAME NUMBER UNIT` lines. Keep evidence in Markdown.
+
+Read `--format hybrid` as a preview. Look at `partial`, inspect `check` and any included `evidence`, then use `sections 12:s1,s4 "13:?p95" "14:*"` for exact sections, literal matches and full source. Old messages have no inferred decision. An empty blocker field records the author's assessment. A verified conclusion still needs evidence. Hybrid reads and `bus_sections` leave cursor positions unchanged. Use `--since` to page forward.
+
+## Listening policy
+
+For an active handoff use a bounded `wait` in the host process. Check new
+messages or changes in pending requests locally before invoking a model.
+The optional `wait --batch-ms N` (MCP `batch_ms`) allows one extra collection
+window after the first result. It defaults to zero. The remaining timeout
+bounds the delay. A full page, a request needing a reply or an escalation in
+the initial result bypasses the window. Later arrivals join the page at the
+end of the window, up to the requested limit.
+A timeout or an unchanged open request alone should not trigger another model
+turn. An inbox read with an updated cursor acknowledges receipt only.
+
+For persistent background listening or scheduled checks, agree on the mode
+with the user. For a schedule establish the interval and a stopping condition
+such as an end time or a maximum number of empty checks. Without such a
+request, check the bus during the task and leave it available for manual use.
+The CLI and MCP tools do not install a scheduler.

@@ -95,6 +95,9 @@ def format_sexp_message(msg: dict[str, Any]) -> str:
     if irt is not None and str(irt) not in ("", "-"):
         parts.append(f":re {irt}")
 
+    for key in ("closes", "already_closed"):
+        if msg.get(key):
+            parts.append(f":{key} (" + " ".join(map(str, msg[key])) + ")")
     parts.append(":r+" if msg.get("needs_reply") else ":r-")
 
     topic = msg.get("topic") or ""
@@ -139,7 +142,7 @@ def format_sexp_message(msg: dict[str, Any]) -> str:
     if unknowns:
         subforms.append("(unk " + " ".join(_sexp_str(str(u)) for u in unknowns) + ")")
 
-    body = (msg.get("body") or "").strip()
+    body = msg.get("body") or ""
     dialect = (msg.get("dialect") or "text").lower()
     if body:
         if dialect == "sexp" and _looks_like_sexp(body):
@@ -167,6 +170,9 @@ def format_compact_line(msg: dict[str, Any]) -> str:
     nr = "r+" if msg.get("needs_reply") else "r-"
     irt = msg.get("in_reply_to")
     irt_part = f" re:{irt}" if irt is not None and str(irt) not in ("", "-") else ""
+    for key in ("closes", "already_closed"):
+        if msg.get(key):
+            irt_part += f" {key}:" + ",".join(map(str, msg[key]))
     verdict = (msg.get("verdict") or "").strip().upper()
     v_part = f" [{verdict}]" if verdict and verdict != "NONE" else ""
     ver_part = " ver!" if msg.get("verified") else ""
@@ -195,6 +201,9 @@ def format_markdown_message(msg: dict[str, Any]) -> str:
         timestamp=str(msg.get("timestamp") or msg.get("created_at") or ""),
     )
     extra_lines: list[str] = []
+    for key in ("closes", "already_closed"):
+        if msg.get(key):
+            extra_lines.append(f"{key}: {json.dumps(msg[key])}")
     if msg.get("act"):
         extra_lines.append(f"act: {msg['act']}")
     if msg.get("trace_id"):
@@ -259,7 +268,7 @@ def format_sexp_status(snapshot: dict[str, Any]) -> str:
     cursors = snapshot.get("cursors") or []
     if cursors:
         cur_items = " ".join(
-            f"({_sexp_atom(c['agent'])} :seq {c['last_seq']} :st {_sexp_atom(c['status'])})"
+            f"({_sexp_atom(c['agent'])} :seq {c['last_seq']} :inbox {c.get('inbox_seq', c['last_seq'])} :st {_sexp_atom(c['status'])})"
             for c in cursors
         )
         lines.append(f"  (agents {cur_items})")

@@ -8,6 +8,7 @@ Subcommands:
     send       Publish a validated message (hard turn-cap, step-budget, epistemic fields, blob dedup)
     read       Read unread/filtered messages in sexp|compact|md|json with atomic cursor updates
     wait       Low-latency adaptive SQLite watcher (wakes on messages or resource lease release)
+    sections   Retrieve exact sections or full source by message ID
     search     Fast FTS5 full-text search across historical messages
     lease      Acquire, renew, release, get, or list atomic TTL+PID-checked resource leases
     state      Get, set, delete, or list versioned Blackboard entries (optimistic concurrency)
@@ -15,6 +16,7 @@ Subcommands:
     status     Compact operational briefing (leases, blackboard, cursors, unread/pending replies)
     migrate    Import a v1 filesystem bus (messages/*.md + cursors/*.txt) into SQLite WAL
     export-md  Export SQLite messages to human-readable Markdown files
+    grammar    Inspect, evolve and use symbolic term grammars
     mcp        Start the zero-dependency JSON-RPC 2.0 MCP stdio server
 """
 
@@ -31,6 +33,8 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bus_codec as codec
 import bus_common as common
+import bus_grammar as grammar
+import bus_hybrid as hybrid
 import bus_store as store_mod
 
 
@@ -80,10 +84,11 @@ def cmd_init(args: argparse.Namespace) -> int:
         default_step_budget=args.step_budget,
     )
 
-    repo_protocol = Path(__file__).resolve().parent.parent / "PROTOCOL.md"
-    dst_protocol = bus_dir / "PROTOCOL.md"
-    if repo_protocol.is_file() and (args.force_protocol or not dst_protocol.exists()):
-        shutil.copy2(repo_protocol, dst_protocol)
+    for filename in ("PROTOCOL.md", "SYMBOLIC.md", "HYBRID.md"):
+        repo_protocol = Path(__file__).resolve().parent.parent / filename
+        dst_protocol = bus_dir / filename
+        if repo_protocol.is_file() and (args.force_protocol or not dst_protocol.exists()):
+            shutil.copy2(repo_protocol, dst_protocol)
 
     print(f"Initialized v2 agent bus (SQLite WAL) at: {bus_dir}")
     if agents:
@@ -126,6 +131,7 @@ def cmd_send(args: argparse.Namespace) -> int:
             body=body,
             needs_reply=needs_reply,
             in_reply_to=args.in_reply_to,
+            closes=[int(n) for n in args.closes.split(",")] if args.closes is not None else None,
             refs=_split_csv(args.refs),
             verdict=args.verdict,
             confidence=args.confidence,
@@ -162,11 +168,41 @@ def cmd_send(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_cancel(args: argparse.Namespace) -> int:
+    store = store_mod.BusStore(common.resolve_bus_dir(args.bus_dir))
+    try:
+        print(json.dumps(store.cancel(agent=args.agent or os.environ.get("BUS_FROM", ""), seq=args.seq)))
+    except ValueError as exc:
+        print(f"bus cancel: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def cmd_sections(args: argparse.Namespace) -> int:
+    store = store_mod.BusStore(common.resolve_bus_dir(args.bus_dir))
+    try:
+        print(hybrid.sections(store, args.items))
+    except ValueError as exc:
+        print(f"bus sections: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _print_page(store, msgs, args):
+    if args.format == "hybrid":
+        print(hybrid.render(store, msgs))
+    elif args.format in ("symbolic", "adaptive"):
+        print(grammar.render(store, msgs, adaptive=args.format == "adaptive", known_version=args.known_version))
+    elif msgs or args.format in ("json", "sexp"):
+        _print_messages(msgs, args.format)
+
+
 def cmd_read(args: argparse.Namespace) -> int:
     bus_dir = common.resolve_bus_dir(args.bus_dir)
     agent = args.agent or os.environ.get("BUS_FROM", "").strip() or None
     store = store_mod.BusStore(bus_dir)
     try:
+        hybrid.check_cursor(args.format, args.update_cursor)
         msgs = store.read(
             agent=agent,
             since=args.since,
@@ -174,17 +210,18 @@ def cmd_read(args: argparse.Namespace) -> int:
             include_self=args.include_self,
             to_me_only=args.to_me_only,
             needs_reply_only=args.needs_reply_only,
+            pending_only=args.pending_only,
             topic=args.topic,
             trace_id=args.trace_id,
             act=args.act,
             limit=args.limit,
             update_cursor=args.update_cursor,
+            page=args.format in ("symbolic", "adaptive", "hybrid"),
         )
     except ValueError as exc:
         print(f"bus read: {exc}", file=sys.stderr)
         return 2
-    if msgs or args.format in ("json", "sexp"):
-        _print_messages(msgs, args.format)
+    _print_page(store, msgs, args)
     return 0
 
 
@@ -192,17 +229,24 @@ def cmd_wait(args: argparse.Namespace) -> int:
     bus_dir = common.resolve_bus_dir(args.bus_dir)
     agent = args.agent or os.environ.get("BUS_FROM", "").strip() or None
     store = store_mod.BusStore(bus_dir)
-    res = store.wait(
-        agent=agent,
-        since=args.since,
-        to_me_only=args.to_me_only,
-        on_lease_free=args.on_lease_free,
-        min_interval=args.min_interval,
-        max_interval=args.max_interval,
-        timeout=args.timeout,
-        update_cursor=args.update_cursor,
-        parent_pid=args.parent_pid,
-    )
+    try:
+        hybrid.check_cursor(args.format, args.update_cursor)
+        res = store.wait(
+            agent=agent,
+            since=args.since,
+            to_me_only=args.to_me_only,
+            on_lease_free=args.on_lease_free,
+            min_interval=args.min_interval,
+            max_interval=args.max_interval,
+            timeout=args.timeout,
+            update_cursor=args.update_cursor,
+            parent_pid=args.parent_pid,
+            batch_ms=args.batch_ms,
+            limit=args.limit,
+        )
+    except ValueError as exc:
+        print(f"bus wait: {exc}", file=sys.stderr)
+        return 2
     if not res["woke"]:
         if res["reason"] == "timeout":
             print("no new message", flush=True)
@@ -211,7 +255,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
     if res["reason"] == "lease_free":
         print(f"lease_free: {res['resource']}", flush=True)
         return 0
-    _print_messages(res["messages"], args.format)
+    _print_page(store, res["messages"], args)
     return 0
 
 
@@ -219,7 +263,7 @@ def cmd_search(args: argparse.Namespace) -> int:
     bus_dir = common.resolve_bus_dir(args.bus_dir)
     store = store_mod.BusStore(bus_dir)
     msgs = store.search(args.query, limit=args.limit, topic=args.topic)
-    _print_messages(msgs, args.format)
+    _print_page(store, msgs, args)
     return 0
 
 
@@ -365,6 +409,21 @@ def cmd_export_md(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_grammar(args: argparse.Namespace) -> int:
+    store = store_mod.BusStore(common.resolve_bus_dir(args.bus_dir))
+    body = args.body
+    try:
+        if args.action in ("encode", "decode", "decode-page") and body is None and not sys.stdin.isatty():
+            body = sys.stdin.buffer.read().decode("utf-8")
+        result = grammar.command(store, args.action, body=body, version=args.version,
+                                 rule=args.rule, agent=args.agent or os.environ.get("BUS_FROM"), result=args.result)
+    except ValueError as exc:
+        print(f"bus grammar: {exc}", file=sys.stderr)
+        return 2
+    print(result["body"] if "body" in result else json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+    return 0
+
+
 def cmd_mcp(args: argparse.Namespace) -> int:
     import importlib.util
 
@@ -409,6 +468,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--act", "--kind", dest="act", required=True, help="req|rev|ans|ana|prop|stat|fyi|ack|esc (or v1 kind)")
     sp.add_argument("--topic", required=True)
     sp.add_argument("--in-reply-to", default=None)
+    sp.add_argument("--closes", help="Exact comma-separated request numbers to resolve instead of inferring from parent")
     sp.add_argument("--needs-reply", default="false")
     sp.add_argument("--refs", default="")
     sp.add_argument("--verdict", default=None, help="ACCEPT|REVISE|BLOCKED|GO|NO_GO|NONE")
@@ -434,21 +494,29 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--format", default="seq", choices=["seq", "sexp", "json"])
     sp.set_defaults(func=cmd_send)
 
+    sp = sub.add_parser("cancel", help="Withdraw a request as its original author")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("--agent", default=None)
+    sp.add_argument("--seq", type=int, required=True)
+    sp.set_defaults(func=cmd_cancel)
+
     # read
     sp = sub.add_parser("read", help="Read unread or filtered messages")
     sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
     sp.add_argument("--agent", default=None)
     sp.add_argument("--since", type=int, default=None)
-    sp.add_argument("--all", dest="read_all", action="store_true")
+    sp.add_argument("--all", dest="read_all", action="store_true", help="Ignore cursor, honor --since")
     sp.add_argument("--include-self", action="store_true")
     sp.add_argument("--to-me-only", action="store_true")
-    sp.add_argument("--needs-reply-only", action="store_true")
+    sp.add_argument("--needs-reply-only", action="store_true", help="Filter on the original needs_reply flag")
+    sp.add_argument("--pending-only", action="store_true", help="Show open requests for this agent independently of cursors")
     sp.add_argument("--topic", default=None)
     sp.add_argument("--trace-id", default=None)
     sp.add_argument("--act", default=None)
     sp.add_argument("--limit", type=int, default=0)
     sp.add_argument("--update-cursor", action="store_true")
-    sp.add_argument("--format", default="sexp", choices=["sexp", "compact", "md", "json"])
+    sp.add_argument("--known-version", help="Adaptive page dictionary already cached by this reader")
+    sp.add_argument("--format", default="sexp", choices=["sexp", "compact", "md", "json", "symbolic", "adaptive", "hybrid"])
     sp.set_defaults(func=cmd_read)
 
     # wait
@@ -457,14 +525,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--agent", default=None)
     sp.add_argument("--since", type=int, default=None)
     sp.add_argument("--to-me-only", action="store_true")
+    sp.add_argument("--batch-ms", type=int, default=0, help="Optional collection window for non-urgent messages")
     sp.add_argument("--on-lease-free", default=None, help="Also wake when this resource lease is released")
     sp.add_argument("--min-interval", type=float, default=0.2)
     sp.add_argument("--max-interval", type=float, default=2.0)
     sp.add_argument("--timeout", type=float, default=600.0)
     sp.add_argument("--update-cursor", action="store_true")
     sp.add_argument("--parent-pid", type=int, default=None)
-    sp.add_argument("--format", default="sexp", choices=["sexp", "compact", "md", "json"])
+    sp.add_argument("--limit", type=int, default=0)
+    sp.add_argument("--known-version", help="Adaptive page dictionary already cached by this reader")
+    sp.add_argument("--format", default="sexp", choices=["sexp", "compact", "md", "json", "symbolic", "adaptive", "hybrid"])
     sp.set_defaults(func=cmd_wait)
+
+    sp = sub.add_parser("sections", help="Fetch exact text without advancing a cursor")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("items", metavar="SEQ:s1,s2|SEQ:?text|SEQ:*", nargs="+")
+    sp.set_defaults(func=cmd_sections)
 
     # search
     sp = sub.add_parser("search", help="FTS5 full-text search across bus history")
@@ -472,7 +548,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("query")
     sp.add_argument("--topic", default=None)
     sp.add_argument("--limit", type=int, default=20)
-    sp.add_argument("--format", default="compact", choices=["sexp", "compact", "md", "json"])
+    sp.add_argument("--format", default="compact", choices=["sexp", "compact", "md", "json", "hybrid"])
     sp.set_defaults(func=cmd_search)
 
     # lease
@@ -532,6 +608,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--out", dest="out_dir", default=None)
     sp.add_argument("--since", type=int, default=0)
     sp.set_defaults(func=cmd_export_md)
+
+    sp = sub.add_parser("grammar", help="Learn versioned symbolic rules, or encode/decode one term")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("action", choices=["show", "history", "preview", "evolve", "pin", "resume", "encode", "decode", "decode-page", "feedback"])
+    sp.add_argument("--body", help="Term, frame or page (defaults to stdin)")
+    sp.add_argument("--version", help="Grammar ID for show, encode, feedback or pin (base for no rules)")
+    sp.add_argument("--rule", type=int, help="Zero-based rule index for feedback")
+    sp.add_argument("--agent", help="Agent submitting feedback (default: BUS_FROM)")
+    sp.add_argument("--result", choices=["ok", "fail"], help="Whether the rule was understood correctly")
+    sp.set_defaults(func=cmd_grammar)
 
     # mcp
     sp = sub.add_parser("mcp", help="Run zero-dependency MCP stdio server")
