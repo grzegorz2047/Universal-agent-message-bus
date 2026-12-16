@@ -174,9 +174,10 @@ def _parse_yaml_list(val: str) -> list[str]:
     return [v.strip("'\"")] if v else []
 
 
-def parse_message(path: Path) -> dict[str, Any]:
+def parse_message(path: Path, *, preserve_body: bool = False, text: str | None = None) -> dict[str, Any]:
     """Parse YAML-subset frontmatter and body from a bus message file."""
-    text = path.read_text(encoding="utf-8")
+    if text is None:
+        text = path.read_text(encoding="utf-8")
     meta: dict[str, Any] = {}
     body = text
     lines = text.splitlines()
@@ -219,7 +220,10 @@ def parse_message(path: Path) -> dict[str, Any]:
                     else:
                         meta[key] = val.strip("'\"")
                         current_list_key = None
-            body = "\n".join(lines[end_idx + 1 :])
+            if preserve_body:
+                body = "".join(text.splitlines(keepends=True)[end_idx + 1:])
+            else:
+                body = "\n".join(lines[end_idx + 1 :])
     m = MESSAGE_FILE_RE.match(path.name)
     if "seq" not in meta and m:
         meta["seq"] = int(m.group(1))

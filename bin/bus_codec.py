@@ -142,7 +142,7 @@ def format_sexp_message(msg: dict[str, Any]) -> str:
     if unknowns:
         subforms.append("(unk " + " ".join(_sexp_str(str(u)) for u in unknowns) + ")")
 
-    body = (msg.get("body") or "").strip()
+    body = msg.get("body") or ""
     dialect = (msg.get("dialect") or "text").lower()
     if body:
         if dialect == "sexp" and _looks_like_sexp(body):

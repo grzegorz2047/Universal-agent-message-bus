@@ -113,3 +113,11 @@ Po przerwie polecenie `read --agent c --pending-only` odnajduje także pytania, 
 Raport może zawierać dowolną liczbę błędów w granicach rozmiaru wiadomości. Wspólny formularz zapisuje liczbę wpisów, a potem ich wartości w kolejności. Gdy błędów nie ma, wpis `["errors"]` oznacza pustą listę błędów. Każdy term ma nazwę, więc samo `[]` nie jest wiadomością.
 
 [Ćwiczenie z trzema uczestnikami](../../README.md#resuming-a-session--wznawianie-sesji) · [Próba rozumienia wiadomości](../../examples/comprehension.py)
+
+## Raporty hybrydowe
+
+Wyobraź sobie raport z tysiącem wierszy dziennika. Lee chce wiedzieć, czy można wydać program. Autor oznacza w raporcie kilka linijek, na przykład `!metric p95 18.40 ms` i `!condition Nie wydawaj bez pomiaru poniżej 16 ms przy zimnym starcie.` Czytelnik widzi na krótkiej karcie dokładnie te same słowa i liczby. Wie też, w jakich warunkach obowiązuje podany próg.
+
+Autor może coś przeoczyć. W [raporcie nr 3 z ćwiczenia](../../README.md#hybrid-reports--raporty-hybrydowe) wpisał `!blocker -`, choć w wynikach kontroli nadal widnieje otwarty błąd. W raporcie nr 5 podobny błąd został już usunięty. Oznaczenie P1 podpowiada, gdzie zajrzeć. Zdanie obok wyjaśnia, co się stało.
+
+Gdy widzisz `partial: true`, część treści pozostaje nieprzeczytana. Możesz otworzyć wybrany fragment, wyszukać frazę albo pobrać cały tekst poleceniem `sections "3:*"`. Po podglądzie wiadomość pozostaje w skrzynce na tej samej pozycji. [Zobacz, jak napisać raport](theory.md#hybrid-v1).

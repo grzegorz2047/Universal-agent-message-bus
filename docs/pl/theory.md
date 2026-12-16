@@ -172,3 +172,45 @@ Po demonstracji `history` wskazuje 64 obserwacje i jeden zablokowany wzorzec. Os
 Niech $r$ oznacza koszt zwartego JSON w postaci kanonicznej, a $w$ koszt innego wariantu. W formacie adaptacyjnym różnica $r-w$ musi wynosić co najmniej 8 jednostek oraz co najmniej $0{,}05r$. Liczba bajtów UTF-8 nie może wzrosnąć. W pojedynczym wierszu `row1` pola mają stałe pozycje, dokładne wartości domyślne są odtwarzane, a pola dodatkowe przekazywane osobno. Koszt obejmuje także słownik, jeśli odbiorca go potrzebuje. Jest to oszacowanie, które może odbiegać od wyniku tokenizera konkretnego modelu.
 
 [Próba porównawcza](../../examples/comprehension.py) wykorzystuje 20 pytań. Dwaj czytelnicy otrzymują każde pytanie w różnych formatach. Ocenie podlegają odpowiedzi wraz z typami wartości i liczba użyć dekodera. Taki pomiar uzupełnia dowód odwracalności o sprawdzenie interpretacji przez model.
+
+## Hybrid v1
+
+Niech $T$ oznacza treść po zastosowaniu skonfigurowanych reguł maskowania danych i ujednoliceniu końców wierszy. Skaner dzieli ją na kolejne sekcje $S_1,\ldots,S_n$. Każdy wiersz trafia do dokładnie jednej sekcji wraz ze swoim zakończeniem. Stąd $S_1\cdots S_n=T$. Identyfikator `s3` dotyczy jednej wiadomości i wersji skanera.
+
+Karta jest projekcją oznaczonych linii. Dwa teksty z takimi samymi liniami mogą zawierać różne dowody. Projekcja nie jest więc różnowartościowa. Wszystkie sekcje można pobrać z bazy. Przeczenie zapisane w polu `!condition` trafia na kartę dosłownie. Jego zgodność ze stanem faktycznym ocenia czytelnik.
+
+### Zapis raportu
+
+Zapisz w pliku `raport.md` taki tekst w UTF-8.
+
+```markdown
+!decision Wstrzymać wydanie
+!ask lee powtórz pomiar
+!metric p95 18.40 ms
+!condition Nie wydawaj, dopóki p95 przy zimnym starcie nie spadnie poniżej 16 ms.
+!blocker P1 cache.cc:43 przekracza limit
+!conflict -
+!unknown Temperatura podczas drugiej próby
+
+## Pomiar
+    próba 1    18.10 ms
+    próba 2    18.40 ms
+```
+
+Zacznij znacznik w pierwszej kolumnie, poza blokiem kodu. Każdy fakt zajmuje jeden fizyczny wiersz. Przed zwykłym akapitem wstaw pusty wiersz. Limit wszystkich zaznaczonych linii wraz z zakończeniami wynosi 1600 bajtów UTF-8.
+
+- Podaj `!decision` lub `!goal` oraz jedno `!ask`. Jeśli nie oczekujesz działania, wpisz `!ask -`. Przy wymaganej odpowiedzi podaj konkretne zadanie.
+- Podaj `!blocker`, `!conflict` i `!unknown`. Dla kilku pozycji powtórz znacznik. Pojedynczy myślnik oznacza, że autor nie zna takiego problemu. Otwarte blokery i sprzeczności wykluczają werdykt `GO` lub `ACCEPT`.
+- Opcjonalne `!metric` zawiera unikalną nazwę, liczbę i jednostkę. Użyj kropki dziesiętnej. Pomiar bazowy i nowy można nazwać `p95.base` i `p95.trial`. Dodaj warunki w `!condition` oraz odwołania w `!ref`.
+
+```sh
+python -I bin/bus.py send --dir .review --from ana --to lee --topic latency --act req --needs-reply true --verdict BLOCKED --dialect hybrid --body-file raport.md
+python -I bin/bus.py read --dir .review --agent lee --pending-only --format hybrid
+python -I bin/bus.py sections --dir .review "1:?cache.cc:43" "1:*"
+```
+
+Przy odczycie `partial: true` oznacza niepełną treść. Mapa `sections` podaje liczbę bajtów i początek sekcji. Lista `check` wskazuje miejsca z wyrazami takimi jak P1. Mapa `evidence` dołącza całe krótkie sekcje do łącznego limitu 600 bajtów. W pozostałych przypadkach użyj np. `sections 7:s2,s4 "8:?p95"`. W MCP służy do tego `bus_sections(items=["7:s2,s4","8:?p95"])`. Podgląd nie przesuwa kursora. Starsze teksty otrzymują indeks bez automatycznego werdyktu.
+
+Program zwraca pełny tekst krótkich wiadomości do 1200 bajtów lub gdy podgląd kosztowałby co najmniej 70% bajtów pełnego wiersza JSON. Koszt w tokenach zależy od modelu. W [ćwiczeniu](../../examples/hybrid_trial.py) porównaj koszty podglądu, pytań i doczytanych fragmentów z kosztem pełnego odczytu przy tej samej poprawności decyzji.
+
+W zwykłym tekście automatyczna deduplikacja zapisuje pozycje wstawionych odsyłaczy oraz oryginalne warianty konfiguracji. Przejście po tych pozycjach od lewej do prawej odtwarza $T$, również wcześniejsze wartości nadpisanych zmiennych. Własne odsyłacze autora pozostają bez zmian. Dane poufne trzeba zamaskować przed zapisem. Informacje utracone przez starszą wersję można odzyskać tylko z oryginału. Ponowny import pomija pliki o tej samej nazwie i treści, jeśli ich skrót zapisała już ta wersja programu.

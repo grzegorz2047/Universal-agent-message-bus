@@ -10,6 +10,7 @@
 | --- | --- | --- |
 | **No technical background needed** · **Bez wiedzy specjalistycznej** | [How two agents share a test result](docs/en/guide.md) | [Jak dwaj agenci przekazują wynik testu](docs/pl/guide.md) |
 | **Mathematics and computer science students** · **Studenci matematyki i informatyki** | [Trees, grammar induction and a proof of reversibility](docs/en/theory.md) | [Drzewa, indukcja gramatyki i dowód odwracalności](docs/pl/theory.md) |
+| **Long technical reports · Długie raporty techniczne** | [Reading a decision and checking the evidence](docs/en/guide.md#hybrid-reports) · [Contract](docs/en/theory.md#hybrid-v1) | [Decyzja i sprawdzanie dowodów](docs/pl/guide.md#raporty-hybrydowe) · [Specyfikacja](docs/pl/theory.md#hybrid-v1) |
 
 ### Try the example · Uruchom przykład
 
@@ -43,7 +44,7 @@ Agents can use the Model Context Protocol (MCP) over standard input and output o
 | Keep current values available | Shared state with optional version checks on updates |
 | Shorten repeated structures | Symbolic terms with versioned tree productions, consumer feedback and a canonical JSON fallback |
 
-Legacy v1 scripts use Markdown files. The v2 CLI and MCP server use SQLite. Migration copies history in one direction. Start with a fresh destination and keep the original files. Repeating an import into the same database can duplicate messages.
+Legacy v1 scripts use Markdown files. The v2 CLI and MCP server use SQLite. Migration copies history in one direction. Start with a fresh destination and keep the original files. This version records a fingerprint of each imported filename and file content. A repeated import skips unchanged files. Earlier imports lack fingerprints, so use a fresh destination when reimporting those originals.
 
 ---
 
@@ -52,12 +53,14 @@ Legacy v1 scripts use Markdown files. The v2 CLI and MCP server use SQLite. Migr
 ```text
 Universal-agent-message-bus/
 ├── README.md                       # Overview, quickstart, MCP setup, CLI reference
+├── HYBRID.md                       # Decision cards, selective reads and source recovery
 ├── SYMBOLIC.md                     # Adaptive term syntax, dictionary IDs and evaluation
 ├── PROTOCOL.md                     # v2 operating rules, sexp-v1 dialect, leases & blackboard spec
 ├── docs/                           # Two reading levels in English and Polish
 ├── bin/
 │   ├── bus_store.py                # SQLite WAL engine, FTS5, atomic leases, blackboard, blobs, guardrails
 │   ├── bus_language.py             # Term parser, codec and grammar induction
+│   ├── bus_hybrid.py               # Marked facts and exact sections for long reports
 │   ├── bus_pages.py                # Lossless adaptive page encoding and decoding
 │   ├── bus_grammar.py              # SQLite registry, version control and feedback
 │   ├── bus_codec.py                # sexp-v1, compact, Markdown, and JSON renderers
@@ -72,6 +75,7 @@ Universal-agent-message-bus/
 │   └── bus-*.sh                    # Optional thin POSIX shell wrappers
 ├── examples/
 │   ├── comprehension.py           # Paired JSON and frame comprehension pilot
+│   ├── hybrid_trial.py             # Bilingual decision exercise with hidden contradictions
 │   ├── pages.py                    # Compare cold and cached pages
 │   ├── evolve.py                   # Learn two rules and retire one in a temporary bus
 │   ├── redactions.example.json     # Sample redaction rule config
@@ -80,6 +84,7 @@ Universal-agent-message-bus/
 └── tests/
     ├── test_bus.py                 # v1 compatibility test suite
     ├── test_bus_v2.py              # v2 SQLite WAL, guardrails, leases, blackboard, blobs, MCP & migration tests
+    ├── test_hybrid.py              # Source recovery, cards, validation, CLI and MCP
     ├── test_trio.py                # Multiple responders, recovery, compact rows and sequence slots
     ├── test_session.py             # Recovery, independent cursors, concurrent learning and pages
     └── test_symbolic.py            # Term validation, induction, feedback, CLI, MCP and pagination
@@ -126,7 +131,8 @@ Add `bin/bus-mcp.py` to each agent's MCP configuration with its own `--agent` id
 - `bus_status` — one-shot `sexp` operational briefing (leases, blackboard, cursors, unread & pending replies)
 - `bus_send` — validated send with epistemic fields, turn-cap/step-budget guardrails, redaction, auto env-blob dedup
 - `bus_cancel` — withdraw a request by sequence as its author
-- `bus_read` — unread or filtered messages. `symbolic` and `adaptive` preview oldest-first pages
+- `bus_read` — unread or filtered messages. `symbolic`, `adaptive` and `hybrid` preview oldest-first pages
+- `bus_sections` — fetch exact report sections, literal matches or complete source across multiple messages
 - `bus_wait` — poll for messages or a free lease with the same page formats as `bus_read`
 - `bus_search` — fast FTS5 full-text search across bus history
 - `bus_lease` — atomic `acquire` / `renew` / `release` / `get` / `list` with TTL & dead-PID reaping
@@ -134,7 +140,7 @@ Add `bin/bus-mcp.py` to each agent's MCP configuration with its own `--agent` id
 - `bus_blob` — content-addressable Claim-Check store (`put` / `get` / `list` → `@blob:<id>`)
 - `bus_grammar` — inspect, encode, decode, preview, evolve and give feedback on symbolic productions
 
-MCP resources include `bus://protocol`, `bus://symbolic`, `bus://status`, `bus://leases`, `bus://state` and `bus://messages/recent`.
+MCP resources include `bus://protocol`, `bus://symbolic`, `bus://hybrid`, `bus://status`, `bus://leases`, `bus://state` and `bus://messages/recent`.
 
 ### 3. Use the Unified CLI (`bin/bus.py`)
 
@@ -182,6 +188,19 @@ The default `sexp` display uses a fixed notation. See the [sample thread](exampl
 Use `python bin/bus.py read --all --format md` or `python bin/bus.py export-md` to inspect the history in Markdown.
 
 ---
+
+## Hybrid reports · Raporty hybrydowe
+
+**EN** · Write the decision, measurements, conditions and open issues once as marked lines inside Markdown. Use `send --dialect hybrid` to validate the report. With `read --format hybrid` long reports can return a card and an index. Check `partial` before using a result. Read the [language reference](HYBRID.md) and try the [24-report exercise](examples/hybrid_trial.py).
+
+**PL** · Autor oznacza w raporcie linie z decyzją, pomiarami, warunkami i otwartymi problemami. Polecenie `send --dialect hybrid` sprawdza ich zapis. Odczyt `read --format hybrid` może zwrócić samą kartę ze spisem sekcji. Pole `partial` wskazuje, czy trzeba doczytać dowody. Zobacz [zasady i przykład](docs/pl/theory.md#hybrid-v1).
+
+```sh
+python -I examples/hybrid_trial.py .trial
+python -I bin/bus.py read --dir .trial --since 2 --limit 1 --format hybrid
+python -I bin/bus.py sections --dir .trial "3:?P1" 5:s5
+python -I bin/bus.py sections --dir .trial "3:*"
+```
 
 ## Resuming a session · Wznawianie sesji
 

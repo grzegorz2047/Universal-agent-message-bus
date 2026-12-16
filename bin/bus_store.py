@@ -32,13 +32,14 @@ from typing import Any, Iterator
 import bus_codec as codec
 import bus_common as common
 import bus_grammar as grammar
+import bus_hybrid as hybrid
 import bus_language as lang
 
 SCHEMA_VERSION = 2
 
 CANONICAL_ACTS = ("req", "rev", "ans", "ana", "prop", "stat", "fyi", "ack", "esc")
 VALID_VERDICTS = ("", "NONE", "ACCEPT", "REVISE", "BLOCKED", "GO", "NO_GO")
-VALID_DIALECTS = ("text", "sexp", "md", "symbolic")
+VALID_DIALECTS = ("text", "sexp", "md", "symbolic", "hybrid")
 
 # Maps both canonical v2 acts and real-world v1/organic kinds to (act, canonical_kind).
 KIND_TO_ACT: dict[str, tuple[str, str]] = {
@@ -70,7 +71,9 @@ KIND_TO_ACT: dict[str, tuple[str, str]] = {
     "escalate": ("esc", "escalate"),
 }
 
-ENV_LINE_RE = re.compile(r"(?:[A-Z][A-Z0-9_]{2,}=\S+(?:\s+|$)){12,}")
+# Extract whole runs on one physical line. Never consume a boundary,
+# indentation, a Markdown line break or a partial name inside a word.
+ENV_LINE_RE = re.compile(r"(?<!\S)[A-Z][A-Z0-9_]{2,}=\S+(?:[ \t]+[A-Z][A-Z0-9_]{2,}=\S+){11,}")
 SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 
 
@@ -284,6 +287,27 @@ class BusStore:
             "CREATE INDEX IF NOT EXISTS idx_messages_from_seq ON messages(from_agent, seq)",
             "CREATE INDEX IF NOT EXISTS idx_messages_needs_reply ON messages(needs_reply, seq)",
             """
+            CREATE TABLE IF NOT EXISTS v1_imports (
+                fingerprint BLOB PRIMARY KEY,
+                seq INTEGER NOT NULL REFERENCES messages(seq)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS env_variants (
+                fingerprint BLOB PRIMARY KEY,
+                content TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS env_spans (
+                seq INTEGER NOT NULL REFERENCES messages(seq),
+                offset INTEGER NOT NULL,
+                blob_id TEXT NOT NULL REFERENCES blobs(blob_id),
+                original BLOB REFERENCES env_variants(fingerprint),
+                PRIMARY KEY(seq,offset)
+            )
+            """,
+            """
             CREATE TABLE IF NOT EXISTS reply_closures (
                 response_seq INTEGER NOT NULL REFERENCES messages(seq),
                 request_seq INTEGER NOT NULL REFERENCES messages(seq),
@@ -423,8 +447,9 @@ class BusStore:
             return
         if self.db_path.is_file():
             with self._read_conn() as conn:
-                if conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
-                                "name IN ('reply_cancellations','reply_closures')").fetchone()[0] == 2:
+                required = {"reply_cancellations", "reply_closures", "env_spans", "env_variants", "v1_imports"}
+                tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                if required.issubset(row[0] for row in tables):
                     self._ready = True
                     return
         self.init()
@@ -587,12 +612,16 @@ class BusStore:
         body: str,
         sender: str,
         blob_refs: list[str],
-    ) -> tuple[str, list[str]]:
+    ) -> tuple[str, list[str], list[tuple[int, str, bytes | None]]]:
         """Replace huge repeated KEY=VAL env dumps (>=12 vars) with deduplicated @blob:<id>."""
         new_refs = list(blob_refs)
 
+        spans = []
+        delta = 0
+
         def repl(match: re.Match[str]) -> str:
-            raw = match.group(0).strip()
+            nonlocal delta
+            raw = match.group(0)
             canonical = deduplicate_env_tokens(raw)
             info = self._put_blob_in_tx(
                 conn,
@@ -604,10 +633,48 @@ class BusStore:
             )
             if info["ref"] not in new_refs:
                 new_refs.append(info["ref"])
-            return f" {info['ref']} "
+            # Store only exceptions to the shared, last-value-wins view.
+            # Offsets refer to the shortened body, never to literal @blob links.
+            original = None
+            if raw != canonical:
+                original = hashlib.sha256(raw.encode("utf-8")).digest()
+                conn.execute("INSERT OR IGNORE INTO env_variants(fingerprint,content) VALUES (?,?)",
+                             (original, raw))
+            spans.append((match.start() + delta, info["blob_id"], original))
+            delta += len(info["ref"]) - len(raw)
+            return info["ref"]
 
         updated = ENV_LINE_RE.sub(repl, body)
-        return re.sub(r" {2,}", " ", updated).strip(), new_refs
+        return updated, new_refs, spans
+
+    @staticmethod
+    def _record_spans(conn, seq, spans):
+        if spans:
+            conn.executemany("INSERT INTO env_spans(seq,offset,blob_id,original) VALUES (?,?,?,?)",
+                             [(seq, *span) for span in spans])
+
+    def source(self, seq: int) -> str:
+        """Restore the post-redaction text. Never follow user-supplied references."""
+        self.ensure_initialized()
+        with self._read_conn() as conn:
+            row = conn.execute("SELECT body FROM messages WHERE seq=?", (seq,)).fetchone()
+            if not row:
+                raise ValueError(f"unknown message #{seq}")
+            body = row["body"]
+            out = []
+            cursor = 0
+            for pos, ref, raw in conn.execute(
+                "SELECT s.offset,s.blob_id,CASE WHEN s.original IS NULL THEN b.content ELSE v.content END "
+                "FROM env_spans s LEFT JOIN blobs b ON b.blob_id=s.blob_id "
+                "LEFT JOIN env_variants v ON v.fingerprint=s.original WHERE s.seq=? ORDER BY s.offset", (seq,)
+            ):
+                marker = "@blob:" + ref
+                if raw is None or pos < cursor or not body.startswith(marker, pos):
+                    raise ValueError(f"invalid environment reference in #{seq}")
+                out.extend((body[cursor:pos], raw))
+                cursor = pos + len(marker)
+            out.append(body[cursor:])
+            return "".join(out)
 
     @staticmethod
     def _attach_closures(conn, messages):
@@ -705,9 +772,10 @@ class BusStore:
         clean_refs = [r.strip() for r in (refs or []) if r and r.strip() and r.strip() != "-"]
         clean_assumptions = [a.strip() for a in (assumptions or []) if a and a.strip()]
         clean_unknowns = [u.strip() for u in (unknowns or []) if u and u.strip()]
-        clean_body = (body or "").replace("\r\n", "\n").strip()
+        clean_body = (body or "").replace("\r\n", "\n")
         symbolic = clean_dialect == "symbolic"
         if symbolic:
+            clean_body = clean_body.strip()
             # Resolve the original rule before redaction. Always persist the
             # canonical tree, so FTS and existing readers never depend on an ID.
             if clean_body.startswith("@"):
@@ -732,7 +800,11 @@ class BusStore:
                 clean_assumptions = [mod.apply_redactions(a, rules) for a in clean_assumptions]
                 clean_unknowns = [mod.apply_redactions(u, rules) for u in clean_unknowns]
 
-        if not allow_empty and not clean_body and not clean_verdict and not blob_payload:
+        if clean_dialect == "hybrid":
+            hybrid.card(hybrid.scan(clean_body), clean_verdict, needs_reply)
+            auto_dedup_env = False
+
+        if not allow_empty and not clean_body.strip() and not clean_verdict and not blob_payload:
             raise ValueError("empty message body refused (provide body, verdict, blob_payload, or allow_empty=True)")
 
         ts = timestamp or now_iso()
@@ -832,8 +904,9 @@ class BusStore:
                 if binfo["ref"] not in clean_refs:
                     clean_refs.append(binfo["ref"])
 
+            spans = []
             if auto_dedup_env and clean_body:
-                clean_body, blob_refs = self._auto_extract_env_blobs(conn, clean_body, clean_sender, blob_refs)
+                clean_body, blob_refs, spans = self._auto_extract_env_blobs(conn, clean_body, clean_sender, blob_refs)
 
             # Also count explicit @blob:<id> references mentioned in refs or body.
             for match in re.findall(r"@blob:[a-f0-9]{12,64}", clean_body + " " + " ".join(clean_refs)):
@@ -878,6 +951,7 @@ class BusStore:
                 ),
             )
             seq = int(cur.lastrowid)
+            self._record_spans(conn, seq, spans)
             if targets:
                 conn.executemany("INSERT INTO reply_closures(response_seq,request_seq,scope,already_closed) "
                                  "VALUES (?,?,?,?)", [(seq, *target) for target in targets])
@@ -964,7 +1038,7 @@ class BusStore:
                 if row:
                     cursor_seq = row["inbox_seq" if to_me_only else "last_seq"]
             clauses = ["seq > ?"]
-            params = [0 if read_all else (since if since is not None else cursor_seq)]
+            params = [since if since is not None else cursor_seq]
             if pending_only:
                 pending = self._pending(conn, clean_agent)
                 if not pending:
@@ -1525,6 +1599,7 @@ class BusStore:
         entries.sort(key=lambda x: (x[0], x[2].name))
 
         imported = 0
+        skipped = 0
         collisions = 0
         seen_orig_seqs: set[int] = set()
         orig_seq_to_new: dict[int, int] = {}
@@ -1538,9 +1613,18 @@ class BusStore:
                     collisions += 1
                 seen_orig_seqs.add(orig_seq)
 
-                raw_text = path.read_text(encoding="utf-8", errors="replace")
-                raw_bytes_in += len(raw_text.encode("utf-8"))
-                meta = common.parse_message(path)
+                raw_text = path.read_text(encoding="utf-8")
+                raw_bytes = raw_text.encode("utf-8")
+                raw_bytes_in += len(raw_bytes)
+                # Filename distinguishes colliding v1 sequences. Hash the exact
+                # same snapshot that we parse, including the front matter.
+                key = hashlib.sha256(path.name.encode("utf-8") + b"\0" + raw_bytes).digest()
+                previous = conn.execute("SELECT seq FROM v1_imports WHERE fingerprint=?", (key,)).fetchone()
+                if previous:
+                    orig_seq_to_new.setdefault(orig_seq, previous[0])
+                    skipped += 1
+                    continue
+                meta = common.parse_message(path, preserve_body=True, text=raw_text)
 
                 raw_sender = str(meta.get("from") or sender_fname)
                 try:
@@ -1577,12 +1661,13 @@ class BusStore:
                 needs_reply = bool(meta.get("needs_reply"))
                 refs = [str(r).strip() for r in (meta.get("refs") or []) if str(r).strip() and str(r).strip() != "-"]
                 ts = str(meta.get("timestamp") or now_iso())
-                body = str(meta.get("body") or "").replace("\r\n", "\n").strip()
+                body = str(meta.get("body") or "").replace("\r\n", "\n")
 
                 blob_refs: list[str] = []
+                spans = []
                 if dedup_env and body:
                     before_blobs = int(conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
-                    body, blob_refs = self._auto_extract_env_blobs(conn, body, sender, blob_refs)
+                    body, blob_refs, spans = self._auto_extract_env_blobs(conn, body, sender, blob_refs)
                     after_blobs = int(conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
                     if blob_refs and after_blobs == before_blobs:
                         deduped_blobs += 1
@@ -1614,6 +1699,8 @@ class BusStore:
                     ),
                 )
                 new_seq = int(cur.lastrowid)
+                self._record_spans(conn, new_seq, spans)
+                conn.execute("INSERT INTO v1_imports(fingerprint,seq) VALUES (?,?)", (key, new_seq))
                 orig_seq_to_new.setdefault(orig_seq, new_seq)
                 imported += 1
 
@@ -1632,7 +1719,7 @@ class BusStore:
                         orig_cur = int(cp.read_text(encoding="utf-8").strip())
                     except ValueError:
                         orig_cur = 0
-                    mapped_cur = orig_seq_to_new.get(orig_cur, min(orig_cur, imported))
+                    mapped_cur = orig_seq_to_new.get(orig_cur, min(orig_cur, imported + skipped))
                     conn.execute(
                         """
                         INSERT INTO cursors(agent, last_seq, inbox_seq, updated_at, status)
@@ -1647,6 +1734,7 @@ class BusStore:
 
         return {
             "imported": imported,
+            "skipped_unchanged": skipped,
             "collisions_resolved": collisions,
             "raw_bytes_in": raw_bytes_in,
             "stored_body_bytes": stored_body_bytes,

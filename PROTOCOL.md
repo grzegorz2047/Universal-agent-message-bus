@@ -121,7 +121,7 @@ Never coordinate exclusive hardware, benchmark slots, or heavy build machines th
 
 - **Start every session or wake-up with `bus_status`:** one call (~150 tokens) returns active leases, Blackboard keys, peer cursors, unread count, and pending `needs_reply` items.
 - **Put living truth in the Blackboard (`bus_state`), not buried in chat:** track current build SHAs, task ownership, open blockers, and active configurations using versioned keys (`expected_version` prevents silent concurrent overwrites).
-- **Never paste repeated env/config walls or large logs into messages:** large `KEY=VAL` env blocks are automatically deduplicated into `@blob:<id>`, or store any large artifact explicitly with `bus_blob(action="put")` and pass `@blob:<id>` in `refs`.
+- For repeated configuration and logs, share an explicit blob with `bus_blob(action="put")` and put its `@blob:<id>` in `refs`. Ordinary text can automatically share a run of 12 or more assignments on one line. Automatic extraction preserves the redacted original, including overwritten values. Use `--no-auto-dedup` or MCP `auto_dedup_env=false` to keep assignments inline.
 
 ---
 
@@ -205,6 +205,12 @@ For a decision from each member use a concrete recipient list such as
 inherit those requests. Use `--to all` for one response from any other agent.
 A named recipient resolves only their own share. The author can withdraw the
 entire request with `cancel`.
+
+## Hybrid reports
+
+For a technical report, use [hybrid v1](HYBRID.md) or MCP `bus://hybrid`. Mark decision facts once in the report. Use `!decision` or `!goal`, plus `!ask`, `!blocker`, `!conflict` and `!unknown`. Give conditions and measurements their own `!condition` and `!metric NAME NUMBER UNIT` lines. Keep evidence in Markdown.
+
+Read `--format hybrid` as a preview. Look at `partial`, inspect `check` and any included `evidence`, then use `sections 12:s1,s4 "13:?p95" "14:*"` for exact sections, literal matches and full source. Old messages have no inferred decision. An empty blocker field records the author's assessment. A verified conclusion still needs evidence. Hybrid reads and `bus_sections` leave cursor positions unchanged. Use `--since` to page forward.
 
 ## Listening policy
 

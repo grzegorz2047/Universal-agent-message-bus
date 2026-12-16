@@ -113,3 +113,11 @@ After a break, `read --agent c --pending-only` retrieves even the questions C ha
 A build report can list a variable number of errors within the message size limits. A shared template records the count followed by the entries in order. With no errors the term is `["errors"]`. Every term needs a name, so a bare `[]` is invalid.
 
 [Three-participant exercise](../../README.md#resuming-a-session--wznawianie-sesji) · [Comprehension exercise](../../examples/comprehension.py)
+
+## Hybrid reports
+
+Imagine a test report with a thousand lines of logs. Lee wants to know whether a release can go ahead. The writer marks a few lines of the report once. Two of them might read `!metric p95 18.40 ms` and `!condition Do not ship unless p95 is below 16 ms on a cold start.` The reader sees the very same words and numbers on a short card.
+
+The writer can miss something. Try [report 3](../../README.md#hybrid-reports--raporty-hybrydowe). Its author marked `!blocker -`, yet the cross-check still lists an open issue. Report 5 mentions an older issue that was resolved. The word P1 tells us where to look. The surrounding sentence tells us what happened.
+
+If `partial` is true, some text is still unread. The reader can open a section, search for a phrase or ask for everything with `sections "3:*"`. The preview leaves the inbox position unchanged. [See how to write a complete report](../../HYBRID.md#write).

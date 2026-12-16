@@ -8,6 +8,7 @@ Subcommands:
     send       Publish a validated message (hard turn-cap, step-budget, epistemic fields, blob dedup)
     read       Read unread/filtered messages in sexp|compact|md|json with atomic cursor updates
     wait       Low-latency adaptive SQLite watcher (wakes on messages or resource lease release)
+    sections   Retrieve exact sections or full source by message ID
     search     Fast FTS5 full-text search across historical messages
     lease      Acquire, renew, release, get, or list atomic TTL+PID-checked resource leases
     state      Get, set, delete, or list versioned Blackboard entries (optimistic concurrency)
@@ -33,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bus_codec as codec
 import bus_common as common
 import bus_grammar as grammar
+import bus_hybrid as hybrid
 import bus_store as store_mod
 
 
@@ -82,7 +84,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         default_step_budget=args.step_budget,
     )
 
-    for filename in ("PROTOCOL.md", "SYMBOLIC.md"):
+    for filename in ("PROTOCOL.md", "SYMBOLIC.md", "HYBRID.md"):
         repo_protocol = Path(__file__).resolve().parent.parent / filename
         dst_protocol = bus_dir / filename
         if repo_protocol.is_file() and (args.force_protocol or not dst_protocol.exists()):
@@ -176,8 +178,20 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sections(args: argparse.Namespace) -> int:
+    store = store_mod.BusStore(common.resolve_bus_dir(args.bus_dir))
+    try:
+        print(hybrid.sections(store, args.items))
+    except ValueError as exc:
+        print(f"bus sections: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def _print_page(store, msgs, args):
-    if args.format in ("symbolic", "adaptive"):
+    if args.format == "hybrid":
+        print(hybrid.render(store, msgs))
+    elif args.format in ("symbolic", "adaptive"):
         print(grammar.render(store, msgs, adaptive=args.format == "adaptive", known_version=args.known_version))
     elif msgs or args.format in ("json", "sexp"):
         _print_messages(msgs, args.format)
@@ -188,6 +202,7 @@ def cmd_read(args: argparse.Namespace) -> int:
     agent = args.agent or os.environ.get("BUS_FROM", "").strip() or None
     store = store_mod.BusStore(bus_dir)
     try:
+        hybrid.check_cursor(args.format, args.update_cursor)
         msgs = store.read(
             agent=agent,
             since=args.since,
@@ -201,7 +216,7 @@ def cmd_read(args: argparse.Namespace) -> int:
             act=args.act,
             limit=args.limit,
             update_cursor=args.update_cursor,
-            page=args.format in ("symbolic", "adaptive"),
+            page=args.format in ("symbolic", "adaptive", "hybrid"),
         )
     except ValueError as exc:
         print(f"bus read: {exc}", file=sys.stderr)
@@ -215,6 +230,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
     agent = args.agent or os.environ.get("BUS_FROM", "").strip() or None
     store = store_mod.BusStore(bus_dir)
     try:
+        hybrid.check_cursor(args.format, args.update_cursor)
         res = store.wait(
             agent=agent,
             since=args.since,
@@ -247,7 +263,7 @@ def cmd_search(args: argparse.Namespace) -> int:
     bus_dir = common.resolve_bus_dir(args.bus_dir)
     store = store_mod.BusStore(bus_dir)
     msgs = store.search(args.query, limit=args.limit, topic=args.topic)
-    _print_messages(msgs, args.format)
+    _print_page(store, msgs, args)
     return 0
 
 
@@ -489,7 +505,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
     sp.add_argument("--agent", default=None)
     sp.add_argument("--since", type=int, default=None)
-    sp.add_argument("--all", dest="read_all", action="store_true")
+    sp.add_argument("--all", dest="read_all", action="store_true", help="Ignore cursor, honor --since")
     sp.add_argument("--include-self", action="store_true")
     sp.add_argument("--to-me-only", action="store_true")
     sp.add_argument("--needs-reply-only", action="store_true", help="Filter on the original needs_reply flag")
@@ -500,7 +516,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--limit", type=int, default=0)
     sp.add_argument("--update-cursor", action="store_true")
     sp.add_argument("--known-version", help="Adaptive page dictionary already cached by this reader")
-    sp.add_argument("--format", default="sexp", choices=["sexp", "compact", "md", "json", "symbolic", "adaptive"])
+    sp.add_argument("--format", default="sexp", choices=["sexp", "compact", "md", "json", "symbolic", "adaptive", "hybrid"])
     sp.set_defaults(func=cmd_read)
 
     # wait
@@ -518,8 +534,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--parent-pid", type=int, default=None)
     sp.add_argument("--limit", type=int, default=0)
     sp.add_argument("--known-version", help="Adaptive page dictionary already cached by this reader")
-    sp.add_argument("--format", default="sexp", choices=["sexp", "compact", "md", "json", "symbolic", "adaptive"])
+    sp.add_argument("--format", default="sexp", choices=["sexp", "compact", "md", "json", "symbolic", "adaptive", "hybrid"])
     sp.set_defaults(func=cmd_wait)
+
+    sp = sub.add_parser("sections", help="Fetch exact text without advancing a cursor")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("items", metavar="SEQ:s1,s2|SEQ:?text|SEQ:*", nargs="+")
+    sp.set_defaults(func=cmd_sections)
 
     # search
     sp = sub.add_parser("search", help="FTS5 full-text search across bus history")
@@ -527,7 +548,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("query")
     sp.add_argument("--topic", default=None)
     sp.add_argument("--limit", type=int, default=20)
-    sp.add_argument("--format", default="compact", choices=["sexp", "compact", "md", "json"])
+    sp.add_argument("--format", default="compact", choices=["sexp", "compact", "md", "json", "hybrid"])
     sp.set_defaults(func=cmd_search)
 
     # lease

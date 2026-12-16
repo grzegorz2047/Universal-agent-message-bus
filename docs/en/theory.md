@@ -172,3 +172,13 @@ After the demo, `history` reports 64 observations and one blocked shape. The las
 Let $r$ be the estimated cost of compact canonical JSON and $w$ the estimated cost of an alternative. The adaptive codec requires $r-w$ to be at least both 8 and $0.05r$, with no increase in UTF-8 bytes. The single-row candidate `row1` uses fixed positions, restores exact defaults and carries additional fields separately. The comparison includes any dictionary needed by the reader. These estimates can differ from a provider's tokenizer.
 
 The [paired exercise](../../examples/comprehension.py) compares independent readers using the same 20 questions in opposite formats. Score exact typed answers and record decoder use separately. Reversible encoding alone cannot measure interpretation by a model.
+
+## Hybrid v1
+
+The [report language](../../HYBRID.md) separates deterministic projection from learned compression. Let $T$ be the redacted, newline-normalized body. The scanner partitions $T$ into consecutive sections $S_1,\ldots,S_n$. Every physical line is appended exactly once, including its terminator if present. Consequently $S_1\cdots S_n=T$. An ID such as `s3` identifies a section within a given sequence and scanner version.
+
+The card projects marked lines from $T$ and groups them by section. Two reports may share all marked lines but differ in their evidence, so this projection is many-to-one. A condition can preserve every character of a negation and still be factually wrong. Tests check structural consistency, scanner boundaries and exact recovery. Reading trials test how readers interpret the evidence.
+
+For a workload, measure the tokens in the preview plus every follow-up call and its response. Compare the sum with a full read at equal decision accuracy. A byte threshold is only a local heuristic. A reader who will inspect every section can request the complete body immediately. [Run the bilingual exercise](../../HYBRID.md#reading-exercise).
+
+For ordinary text, environment extraction records the offsets of inserted references in the shortened body. Replacing only those positions from left to right with the original variants recovers $T$. Two inputs with different earlier assignments can share the same effective blob. A literal reference typed by a user is left intact. This guarantee applies to new writes with the position map.
