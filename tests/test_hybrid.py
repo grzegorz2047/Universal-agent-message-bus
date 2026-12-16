@@ -131,11 +131,11 @@ class Reports(unittest.TestCase):
         self.assertEqual(row["sections"][sid][1], "## Check")
         self.assertEqual(row["sections"][sid][0], len(row["evidence"][sid].encode()))
         self.assertIn("P1 worker.cc:45", row["evidence"][sid])
-        matches = json.loads(h.sections(self.store, ["1:?WoRker.cc:45", "1:?not found"]))["messages"]
+        matches = json.loads(h.sections(self.store, ["1:?WoRker.cc:45", "1:?not found"], per_selector=True))["messages"]
         self.assertEqual(matches[0]["sections"], row["evidence"])
         self.assertEqual(matches[1]["sections"], {})
         self.assertTrue(matches[1]["partial"])
-        result = json.loads(h.sections(self.store, [f"1:{sid}", "1:*"]))["messages"]
+        result = json.loads(h.sections(self.store, [f"1:{sid}", "1:*"], per_selector=True))["messages"]
         self.assertTrue(result[0]["partial"])
         self.assertTrue(result[0]["sections"][sid].endswith("remains open\n"))
         self.assertEqual(result[1], {"seq": 1, "partial": False, "body": body})
@@ -147,10 +147,42 @@ class Reports(unittest.TestCase):
         self.assertEqual(h.view(self.send(CARD, "hybrid"), CARD)["body"], CARD)
         dense = "## X\n" * 500
         self.assertFalse(h.view(self.send(dense), dense)["partial"])
-        for bad in ([], "1:*", ["1:s1", "1:s999"], ["1:s2,s2"], ["1:*,s2"], [None],
+        for bad in ([], "1:*", ["1:s1", "1:s999"], ["1:*,s2"], [None],
                     ["456:*"], ["-1:s3"], ["9999999999999999999:*"]):
             with self.assertRaises(ValueError):
                 h.sections(self.store, bad)
+
+    def test_overlapping_selectors_union_in_source_order(self):
+        text = "## A\ntrim once\n## B\nagain trim\n## B\nagain trim\n"
+        self.send(text)
+        self.send(text)
+        items = ["1:s2,s2", "2:s2", "1:?TRIM", "1:?absent", "2:s2"]
+        result = json.loads(h.sections(self.store, items))["messages"]
+        self.assertEqual([x["seq"] for x in result], [1, 2])
+        self.assertEqual(result[0]["matches"], {"1": ["s2"], "3": ["s1", "s2", "s3"], "4": []})
+        self.assertFalse(result[0]["partial"])
+        self.assertEqual("".join(result[0]["sections"].values()), text)
+        self.assertEqual(list(result[1]["sections"]), ["s2"])
+        self.assertTrue(result[1]["partial"])
+        self.assertEqual(json.loads(self.cli("sections", *items).stdout)["messages"], result)
+        legacy = self.cli("sections", "--per-selector", "1:s2", "2:*", "1:?trim")
+        self.assertEqual([x["seq"] for x in json.loads(legacy.stdout)["messages"]], [1, 2, 1])
+
+    def test_full_request_wins_but_validates_entire_batch(self):
+        text = "## A\ntrim once\n## B\nagain trim\n"
+        self.send(text)
+        items = ["1:s1", "1:*", "1:?trim", "1:*"]
+        expected = [{"seq": 1, "partial": False, "body": text,
+                     "matches": {"1": ["s1"], "2": "*", "3": ["s1", "s2"], "4": "*"}}]
+        self.assertEqual(json.loads(h.sections(self.store, items))["messages"], expected)
+        with self.assertRaises(ValueError):
+            h.sections(self.store, ["1:*", "1:s999"])
+        server = runpy.run_path(str(BIN / "bus-mcp.py"))["BusMCPServer"](self.path, "bob")
+        output, error = server.call_tool("bus_sections", {"items": items})
+        self.assertFalse(error, output)
+        self.assertEqual(json.loads(output)["messages"], expected)
+        old, error = server.call_tool("bus_sections", {"items": items, "per_selector": True})
+        self.assertEqual(len(json.loads(old)["messages"]), 4)
 
     def test_cli_batch_and_cursor(self):
         self.send(CARD + LOG, "hybrid", needs_reply=True)

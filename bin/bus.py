@@ -8,6 +8,7 @@ Subcommands:
     send       Publish a validated message (hard turn-cap, step-budget, epistemic fields, blob dedup)
     read       Read unread/filtered messages in sexp|compact|md|json with atomic cursor updates
     wait       Low-latency adaptive SQLite watcher (wakes on messages or resource lease release)
+    knowledge  Record, inspect and verify evidence-backed claims
     sections   Retrieve exact sections or full source by message ID
     search     Fast FTS5 full-text search across historical messages
     lease      Acquire, renew, release, get, or list atomic TTL+PID-checked resource leases
@@ -35,6 +36,7 @@ import bus_codec as codec
 import bus_common as common
 import bus_grammar as grammar
 import bus_hybrid as hybrid
+import bus_knowledge as ledger
 import bus_store as store_mod
 
 
@@ -84,7 +86,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         default_step_budget=args.step_budget,
     )
 
-    for filename in ("PROTOCOL.md", "SYMBOLIC.md", "HYBRID.md"):
+    for filename in ("PROTOCOL.md", "SYMBOLIC.md", "HYBRID.md", "KNOWLEDGE.md"):
         repo_protocol = Path(__file__).resolve().parent.parent / filename
         dst_protocol = bus_dir / filename
         if repo_protocol.is_file() and (args.force_protocol or not dst_protocol.exists()):
@@ -178,10 +180,25 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_knowledge(args: argparse.Namespace) -> int:
+    store = store_mod.BusStore(common.resolve_bus_dir(args.bus_dir))
+    fields = ("scope", "key", "kind", "value", "evidence", "reason", "id", "request_id", "since", "explain")
+    params = {name: getattr(args, name) for name in fields if getattr(args, name) is not None}
+    try:
+        if args.depends is not None:
+            params["depends"] = [int(n) for n in args.depends.split(",")]
+        result = store.knowledge(args.action, agent=args.agent or os.environ.get("BUS_FROM"), **params)
+    except ValueError as exc:
+        print(f"bus knowledge: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+    return 0
+
+
 def cmd_sections(args: argparse.Namespace) -> int:
     store = store_mod.BusStore(common.resolve_bus_dir(args.bus_dir))
     try:
-        print(hybrid.sections(store, args.items))
+        print(hybrid.sections(store, args.items, per_selector=args.per_selector))
     except ValueError as exc:
         print(f"bus sections: {exc}", file=sys.stderr)
         return 2
@@ -537,8 +554,26 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--format", default="sexp", choices=["sexp", "compact", "md", "json", "symbolic", "adaptive", "hybrid"])
     sp.set_defaults(func=cmd_wait)
 
+    sp = sub.add_parser("knowledge", help="Evidence-backed shared claims and revision deltas")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("action", choices=ledger.ACTIONS)
+    sp.add_argument("--agent", help="Writer identity (or BUS_FROM)")
+    sp.add_argument("--scope", help="Context such as a build and scenario")
+    sp.add_argument("--key", help="Stable fact name within the scope")
+    sp.add_argument("--kind", choices=ledger.KINDS)
+    sp.add_argument("--value")
+    sp.add_argument("--evidence", help="Local message and 1-based line, e.g. 7:L3")
+    sp.add_argument("--depends", help="Comma-separated active claim IDs")
+    sp.add_argument("--id", type=int, help="Claim ID")
+    sp.add_argument("--reason", help="Reason for refutation or retraction")
+    sp.add_argument("--request-id", help="Optional retry key scoped to this writer")
+    sp.add_argument("--since", type=int, help="Exclusive knowledge revision")
+    sp.add_argument("--explain", action="store_true", default=None, help="Include reasons behind rechecks in show")
+    sp.set_defaults(func=cmd_knowledge)
+
     sp = sub.add_parser("sections", help="Fetch exact text without advancing a cursor")
     sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("--per-selector", action="store_true", help="Return one row per selector, including repeats")
     sp.add_argument("items", metavar="SEQ:s1,s2|SEQ:?text|SEQ:*", nargs="+")
     sp.set_defaults(func=cmd_sections)
 

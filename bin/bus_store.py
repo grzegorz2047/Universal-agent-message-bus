@@ -33,6 +33,7 @@ import bus_codec as codec
 import bus_common as common
 import bus_grammar as grammar
 import bus_hybrid as hybrid
+import bus_knowledge as ledger
 import bus_language as lang
 
 SCHEMA_VERSION = 2
@@ -403,6 +404,7 @@ class BusStore:
         with self._write_tx() as conn:
             for stmt in schema_stmts:
                 conn.execute(stmt)
+            conn.execute(ledger.SCHEMA)
 
             # Older v2 databases had one cursor. Preserve their high-water mark
             # in both views. The write transaction serializes concurrent upgrades.
@@ -447,7 +449,8 @@ class BusStore:
             return
         if self.db_path.is_file():
             with self._read_conn() as conn:
-                required = {"reply_cancellations", "reply_closures", "env_spans", "env_variants", "v1_imports"}
+                required = {"reply_cancellations", "reply_closures", "env_spans", "env_variants", "v1_imports",
+                            "knowledge_events"}
                 tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
                 if required.issubset(row[0] for row in tables):
                     self._ready = True
@@ -657,24 +660,39 @@ class BusStore:
         """Restore the post-redaction text. Never follow user-supplied references."""
         self.ensure_initialized()
         with self._read_conn() as conn:
-            row = conn.execute("SELECT body FROM messages WHERE seq=?", (seq,)).fetchone()
-            if not row:
-                raise ValueError(f"unknown message #{seq}")
-            body = row["body"]
-            out = []
-            cursor = 0
-            for pos, ref, raw in conn.execute(
-                "SELECT s.offset,s.blob_id,CASE WHEN s.original IS NULL THEN b.content ELSE v.content END "
-                "FROM env_spans s LEFT JOIN blobs b ON b.blob_id=s.blob_id "
-                "LEFT JOIN env_variants v ON v.fingerprint=s.original WHERE s.seq=? ORDER BY s.offset", (seq,)
-            ):
-                marker = "@blob:" + ref
-                if raw is None or pos < cursor or not body.startswith(marker, pos):
-                    raise ValueError(f"invalid environment reference in #{seq}")
-                out.extend((body[cursor:pos], raw))
-                cursor = pos + len(marker)
-            out.append(body[cursor:])
-            return "".join(out)
+            return self._source(conn, seq)
+
+    @staticmethod
+    def _source(conn, seq):
+        row = conn.execute("SELECT body FROM messages WHERE seq=?", (seq,)).fetchone()
+        if not row:
+            raise ValueError(f"unknown message #{seq}")
+        body = row["body"]
+        out = []
+        cursor = 0
+        for pos, ref, raw in conn.execute(
+            "SELECT s.offset,s.blob_id,CASE WHEN s.original IS NULL THEN b.content ELSE v.content END "
+            "FROM env_spans s LEFT JOIN blobs b ON b.blob_id=s.blob_id "
+            "LEFT JOIN env_variants v ON v.fingerprint=s.original WHERE s.seq=? ORDER BY s.offset", (seq,)
+        ):
+            marker = "@blob:" + ref
+            if raw is None or pos < cursor or not body.startswith(marker, pos):
+                raise ValueError(f"invalid environment reference in #{seq}")
+            out.extend((body[cursor:pos], raw))
+            cursor = pos + len(marker)
+        out.append(body[cursor:])
+        return "".join(out)
+
+    def knowledge(self, action, *, agent=None, **args):
+        """Use the bus identity and configured redaction rules for all claim writes."""
+        redactor = _load_redactor(self.bus_dir, None) if action in ledger.WRITES else None
+        if "redact" in args:
+            raise ValueError("knowledge redaction cannot be overridden")
+
+        def clean(text):
+            return redactor[0].apply_redactions(text, redactor[1]) if redactor else text
+
+        return ledger.command(self, action, agent=agent, redact=clean, **args)
 
     @staticmethod
     def _attach_closures(conn, messages):
@@ -1571,7 +1589,7 @@ class BusStore:
             sender = msg["from"]
             dst = target_dir / f"{seq:04d}-{sender}.md"
             tmp = target_dir / f".tmp-{seq:04d}-{sender}-{os.getpid()}.md"
-            tmp.write_text(codec.format_markdown_message(msg), encoding="utf-8", newline="\n")
+            tmp.write_bytes(codec.format_markdown_message(msg).encode("utf-8"))
             os.replace(tmp, dst)
             written += 1
         return written

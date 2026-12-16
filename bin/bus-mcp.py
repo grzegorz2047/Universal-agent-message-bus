@@ -25,6 +25,7 @@ import bus_codec as codec
 import bus_common as common
 import bus_grammar as grammar
 import bus_hybrid as hybrid
+import bus_knowledge as ledger
 import bus_store as store_mod
 
 SERVER_NAME = "universal-agent-message-bus"
@@ -148,9 +149,30 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "bus_knowledge",
+        "description": ("Read or update shared claims. show and history use knowledge revisions. "
+                        "Writes use the configured server identity and require a local SEQ:Lnumber citation. "
+                        "assert requires scope, key, kind and value. Verify another author's claim with id. "
+                        "refute and retract also require a reason. evidence retrieves the cited lines by id."),
+        "inputSchema": {"type": "object", "additionalProperties": False, "required": ["action"],
+                        "properties": {
+                            "action": {"type": "string", "enum": list(ledger.ACTIONS)},
+                            "scope": {"type": "string"}, "key": {"type": "string"},
+                            "kind": {"type": "string", "enum": list(ledger.KINDS)},
+                            "value": {"type": "string"}, "reason": {"type": "string"},
+                            "id": {"type": "integer", "minimum": 1},
+                            "evidence": {"type": "string"},
+                            "depends": {"type": "array", "items": {"type": "integer", "minimum": 1}},
+                            "since": {"type": "integer", "minimum": 0},
+                            "request_id": {"type": "string"},
+                            "explain": {"type": "boolean", "description": "Include recheck causes in show."},
+                        }},
+    },
+    {
         "name": "bus_sections",
-        "description": "Retrieve exact sections from a hybrid preview, or the full source. Batch selectors such as ['7:s2,s3','8:*','9:?literal']. Search matches whole sections containing the text. No cursor changes.",
+        "description": "Retrieve exact sections from a hybrid preview, or the full source. Batch selectors such as ['7:s2,s3','8:*','9:?literal']. One row per message. matches maps 1-based selector positions to IDs. No cursor changes.",
         "inputSchema": {"type": "object", "required": ["items"], "properties": {
+            "per_selector": {"type": "boolean", "default": False},
             "items": {"type": "array", "minItems": 1, "items": {"type": "string"}}}},
     },
     {
@@ -250,6 +272,12 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 RESOURCES: list[dict[str, Any]] = [
+    {
+        "uri": "bus://knowledge",
+        "name": "Shared knowledge protocol",
+        "description": "Ledger actions, evidence and recovery after a restart.",
+        "mimeType": "text/markdown",
+    },
     {
         "uri": "bus://hybrid",
         "name": "Hybrid report language",
@@ -458,8 +486,16 @@ class BusMCPServer:
                                           known_version=args.get("known_version")), False
                 return self._format_messages(res["messages"], fmt), False
 
+            if name == "bus_knowledge":
+                if "agent" in args or "from" in args or "redact" in args:
+                    raise ValueError("use the configured server identity and redaction rules")
+                if "action" not in args:
+                    raise ValueError("missing action")
+                result = self.store.knowledge(agent=self._resolve_agent(None), **args)
+                return json.dumps(result, ensure_ascii=False, separators=(",", ":")), False
+
             if name == "bus_sections":
-                return hybrid.sections(self.store, args["items"]), False
+                return hybrid.sections(self.store, args["items"], per_selector=args.get("per_selector", False)), False
 
             if name == "bus_search":
                 msgs = self.store.search(
@@ -563,7 +599,8 @@ class BusMCPServer:
             return json.dumps({"error": "invalid_request", "message": str(exc)}, ensure_ascii=False), True
 
     def read_resource(self, uri: str) -> tuple[str, str]:
-        documents = {"bus://protocol": "PROTOCOL.md", "bus://symbolic": "SYMBOLIC.md", "bus://hybrid": "HYBRID.md"}
+        documents = {"bus://protocol": "PROTOCOL.md", "bus://symbolic": "SYMBOLIC.md",
+                     "bus://hybrid": "HYBRID.md", "bus://knowledge": "KNOWLEDGE.md"}
         if uri in documents:
             filename = documents[uri]
             local_proto = self.store.bus_dir / filename
