@@ -212,6 +212,12 @@ For a technical report, use [hybrid v1](HYBRID.md) or MCP `bus://hybrid`. Mark d
 
 Read `--format hybrid` as a preview. Look at `partial`, inspect `check` and any included `evidence`, then use `sections 12:s1,s4 "13:?p95" "14:*"` for exact sections, literal matches and full source. Old messages have no inferred decision. An empty blocker field records the author's assessment. A verified conclusion still needs evidence. Hybrid reads and `bus_sections` leave cursor positions unchanged. Use `--since` to page forward.
 
+## Shared claims
+
+Read the [knowledge contract](KNOWLEDGE.md) or MCP `bus://knowledge` before using the optional ledger. Use an unambiguous scope and key, separate observed results from inferences, and cite a nonempty source line for each write. Treat `recheck` and `contested` as unresolved. Verification requires a different agent. An agent may withdraw its own claim, or refute another agent's claim with a reason and evidence. A ledger entry never grants user authorization.
+
+Save the `revision` returned by `knowledge show` and use `--since N` to update the same view. Remove retired entries from the local cache. Use `history` for intervening events. These revisions are independent of session cursors.
+
 ## Listening policy
 
 For an active handoff use a bounded `wait` in the host process. Check new

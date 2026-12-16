@@ -12,6 +12,8 @@
 | **Mathematics and computer science students** · **Studenci matematyki i informatyki** | [Trees, grammar induction and a proof of reversibility](docs/en/theory.md) | [Drzewa, indukcja gramatyki i dowód odwracalności](docs/pl/theory.md) |
 | **Long technical reports · Długie raporty techniczne** | [Reading a decision and checking the evidence](docs/en/guide.md#hybrid-reports) · [Contract](docs/en/theory.md#hybrid-v1) | [Decyzja i sprawdzanie dowodów](docs/pl/guide.md#raporty-hybrydowe) · [Specyfikacja](docs/pl/theory.md#hybrid-v1) |
 
+[Shared knowledge and evidence](KNOWLEDGE.md) · [Wspólny rejestr twierdzeń](KNOWLEDGE.md#skrót-po-polsku)
+
 ### Try the example · Uruchom przykład
 
 From the repository root with Python 3.11 or 3.13 · W głównym katalogu projektu z Pythonem 3.11 lub 3.13
@@ -39,6 +41,7 @@ Agents can use the Model Context Protocol (MCP) over standard input and output o
 | Order concurrent messages | SQLite WAL, a transaction per send and a database-assigned sequence number |
 | Find and follow work | Independent inbox and feed cursors, persistent open questions, adaptive polling and full-text search when SQLite includes FTS5 |
 | Coordinate access to a shared machine | Time-limited leases with optional process checks |
+| Track an observation and its implications | Optional [knowledge ledger](KNOWLEDGE.md) with scoped claims, citations, review, conflicts and revision deltas |
 | Store large logs once | Content-addressed blobs referenced by `@blob:<id>` |
 | Limit repeated discussions | Topic turn limits, reply budgets and trace IDs |
 | Keep current values available | Shared state with optional version checks on updates |
@@ -53,6 +56,7 @@ Legacy v1 scripts use Markdown files. The v2 CLI and MCP server use SQLite. Migr
 ```text
 Universal-agent-message-bus/
 ├── README.md                       # Overview, quickstart, MCP setup, CLI reference
+├── KNOWLEDGE.md                    # Shared claims and traceable evidence
 ├── HYBRID.md                       # Decision cards, selective reads and source recovery
 ├── SYMBOLIC.md                     # Adaptive term syntax, dictionary IDs and evaluation
 ├── PROTOCOL.md                     # v2 operating rules, sexp-v1 dialect, leases & blackboard spec
@@ -60,6 +64,7 @@ Universal-agent-message-bus/
 ├── bin/
 │   ├── bus_store.py                # SQLite WAL engine, FTS5, atomic leases, blackboard, blobs, guardrails
 │   ├── bus_language.py             # Term parser, codec and grammar induction
+│   ├── bus_knowledge.py            # Event log and derived claim states
 │   ├── bus_hybrid.py               # Marked facts and exact sections for long reports
 │   ├── bus_pages.py                # Lossless adaptive page encoding and decoding
 │   ├── bus_grammar.py              # SQLite registry, version control and feedback
@@ -84,6 +89,7 @@ Universal-agent-message-bus/
 └── tests/
     ├── test_bus.py                 # v1 compatibility test suite
     ├── test_bus_v2.py              # v2 SQLite WAL, guardrails, leases, blackboard, blobs, MCP & migration tests
+    ├── test_knowledge.py           # Concurrent writes, provenance, rechecks, CLI and MCP
     ├── test_hybrid.py              # Source recovery, cards, validation, CLI and MCP
     ├── test_trio.py                # Multiple responders, recovery, compact rows and sequence slots
     ├── test_session.py             # Recovery, independent cursors, concurrent learning and pages
@@ -132,6 +138,7 @@ Add `bin/bus-mcp.py` to each agent's MCP configuration with its own `--agent` id
 - `bus_send` — validated send with epistemic fields, turn-cap/step-budget guardrails, redaction, auto env-blob dedup
 - `bus_cancel` — withdraw a request by sequence as its author
 - `bus_read` — unread or filtered messages. `symbolic`, `adaptive` and `hybrid` preview oldest-first pages
+- `bus_knowledge` — assert, verify, refute, retract, inspect evidence or read a state delta
 - `bus_sections` — fetch exact report sections, literal matches or complete source across multiple messages
 - `bus_wait` — poll for messages or a free lease with the same page formats as `bus_read`
 - `bus_search` — fast FTS5 full-text search across bus history
@@ -140,7 +147,7 @@ Add `bin/bus-mcp.py` to each agent's MCP configuration with its own `--agent` id
 - `bus_blob` — content-addressable Claim-Check store (`put` / `get` / `list` → `@blob:<id>`)
 - `bus_grammar` — inspect, encode, decode, preview, evolve and give feedback on symbolic productions
 
-MCP resources include `bus://protocol`, `bus://symbolic`, `bus://hybrid`, `bus://status`, `bus://leases`, `bus://state` and `bus://messages/recent`.
+MCP resources include `bus://protocol`, `bus://symbolic`, `bus://hybrid`, `bus://knowledge`, `bus://status`, `bus://leases`, `bus://state` and `bus://messages/recent`.
 
 ### 3. Use the Unified CLI (`bin/bus.py`)
 
@@ -200,6 +207,17 @@ python -I examples/hybrid_trial.py .trial
 python -I bin/bus.py read --dir .trial --since 2 --limit 1 --format hybrid
 python -I bin/bus.py sections --dir .trial "3:?P1" 5:s5
 python -I bin/bus.py sections --dir .trial "3:*"
+```
+
+## Shared knowledge · Wspólny stan wiedzy
+
+**EN** · An agent can record a measurement once, cite its exact source line and link a hypothesis to it. When a reviewer refutes the hypothesis, dependent plans are flagged for review. The original observation stays available. [Try the example](KNOWLEDGE.md#try-it-in-a-fresh-directory).
+
+**PL** · Agent zapisuje pomiar ze wskazaniem wiersza w raporcie. Może na nim oprzeć hipotezę i powiązać z nią plan. Po obaleniu hipotezy plan otrzyma status `recheck`, a pomiar pozostanie dostępny. [Przykład i instrukcja](KNOWLEDGE.md#skrót-po-polsku).
+
+```sh
+python -I bin/bus.py knowledge show --dir .claims
+python -I bin/bus.py knowledge history --dir .claims
 ```
 
 ## Resuming a session · Wznawianie sesji
