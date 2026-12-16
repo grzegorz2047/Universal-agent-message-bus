@@ -70,6 +70,28 @@ class KnowledgeTests(unittest.TestCase):
                 self.record(key="new", depends=[n])
         self.assertEqual(len(self.s.knowledge("history")["events"]), 8)
 
+    def test_explain_cites_retired_causes_and_marks_reused_evidence(self):
+        self.record()
+        self.s.knowledge("verify", id=1, agent="ben", evidence="1:1")
+        self.assertEqual(self.show(id=1)["claims"][0]["same_evidence"], ["ben"])
+        self.record(key="cause", kind="inferred", evidence="1:2")
+        self.record(key="plan", kind="planned", depends=[3], evidence="2:1")
+        self.record(key="follow", kind="planned", scope="other", depends=[4], evidence="2:2")
+        self.s.knowledge("refute", id=3, agent="ben", evidence="1:4", reason="GPU evidence")
+        self.assertNotIn("causes", self.show())
+        answer = self.show(scope="other", explain=True)
+        self.assertEqual(answer["causes"]["4"]["recheck"], [3])
+        self.assertEqual(answer["causes"]["3"]["reason"], "GPU evidence")
+        self.assertEqual(answer["causes"]["3"]["counterevidence"], "1:L4")
+        self.assertEqual(json.loads(self.cli("show", "--scope", "other", "--explain").stdout), answer)
+        server = Server(self.path, "ben")
+        data, error = server.call_tool("bus_knowledge", {"action": "show", "scope": "other", "explain": True})
+        self.assertFalse(error, data)
+        self.assertEqual(json.loads(data), answer)
+        self.assertEqual(self.show(since=6, explain=True)["causes"], {})
+        with self.assertRaises(ValueError):
+            self.s.knowledge("history", explain=True)
+
     def test_conflict_and_retraction_do_not_destroy_history(self):
         self.record()
         self.record(scope="build-b", evidence="2:3")
