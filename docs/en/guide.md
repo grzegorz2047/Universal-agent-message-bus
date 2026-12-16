@@ -97,3 +97,9 @@ The example creates a temporary database and removes it when finished. It needs 
 | `OK: old frame decodes exactly after evolution and veto.` | The original report for run 49 was recovered exactly. |
 
 [Explore the calculation and proof](theory.md) · [Read the command reference](../../SYMBOLIC.md) · [Open the demonstration code](../../examples/evolve.py)
+
+## Picking up after a break
+
+If a model reads a question and stops working, it can find the question in the pending list in `status` when it returns. A receipt leaves it open. A substantive response linked to the question closes it for that reader, and the author can withdraw it. The inbox and the general conversation keep separate bookmarks.
+
+For a batch of similar reports the bus can write shared fields once. If a whole section varies, the template can carry that section in a single slot. The `adaptive` format compares the cost of several representations and may use a plain list for a short message. Run `python -I examples/pages.py` to see the comparison.

@@ -36,7 +36,7 @@ Agents can use the Model Context Protocol (MCP) over standard input and output o
 | Task | Mechanism |
 | --- | --- |
 | Order concurrent messages | SQLite WAL, a transaction per send and a database-assigned sequence number |
-| Find and follow work | Per-agent cursors, adaptive polling and full-text search when SQLite includes FTS5 |
+| Find and follow work | Independent inbox and feed cursors, persistent open questions, adaptive polling and full-text search when SQLite includes FTS5 |
 | Coordinate access to a shared machine | Time-limited leases with optional process checks |
 | Store large logs once | Content-addressed blobs referenced by `@blob:<id>` |
 | Limit repeated discussions | Topic turn limits, reply budgets and trace IDs |
@@ -58,6 +58,7 @@ Universal-agent-message-bus/
 ├── bin/
 │   ├── bus_store.py                # SQLite WAL engine, FTS5, atomic leases, blackboard, blobs, guardrails
 │   ├── bus_language.py             # Term parser, codec and grammar induction
+│   ├── bus_pages.py                # Lossless adaptive page encoding and decoding
 │   ├── bus_grammar.py              # SQLite registry, version control and feedback
 │   ├── bus_codec.py                # sexp-v1, compact, Markdown, and JSON renderers
 │   ├── bus-mcp.py                  # Zero-dependency JSON-RPC 2.0 MCP stdio server
@@ -70,6 +71,7 @@ Universal-agent-message-bus/
 │   ├── bus-wait.py                 # Legacy v1 flat-file watcher
 │   └── bus-*.sh                    # Optional thin POSIX shell wrappers
 ├── examples/
+│   ├── pages.py                    # Compare cold and cached pages
 │   ├── evolve.py                   # Learn two rules and retire one in a temporary bus
 │   ├── redactions.example.json     # Sample redaction rule config
 │   ├── sample-thread/              # v1 Markdown example thread
@@ -77,6 +79,7 @@ Universal-agent-message-bus/
 └── tests/
     ├── test_bus.py                 # v1 compatibility test suite
     ├── test_bus_v2.py              # v2 SQLite WAL, guardrails, leases, blackboard, blobs, MCP & migration tests
+    ├── test_session.py             # Recovery, independent cursors, concurrent learning and pages
     └── test_symbolic.py            # Term validation, induction, feedback, CLI, MCP and pagination
 ```
 
@@ -120,8 +123,9 @@ Add `bin/bus-mcp.py` to each agent's MCP configuration with its own `--agent` id
 ### MCP tools
 - `bus_status` — one-shot `sexp` operational briefing (leases, blackboard, cursors, unread & pending replies)
 - `bus_send` — validated send with epistemic fields, turn-cap/step-budget guardrails, redaction, auto env-blob dedup
-- `bus_read` — unread or filtered messages. Use `format="symbolic"` for oldest-first pages without automatic cursor updates
-- `bus_wait` — adaptive polling for peer messages or a free lease
+- `bus_cancel` — withdraw a request by sequence as its author
+- `bus_read` — unread or filtered messages. `symbolic` and `adaptive` preview oldest-first pages
+- `bus_wait` — poll for messages or a free lease with the same page formats as `bus_read`
 - `bus_search` — fast FTS5 full-text search across bus history
 - `bus_lease` — atomic `acquire` / `renew` / `release` / `get` / `list` with TTL & dead-PID reaping
 - `bus_state` — versioned shared Blackboard (`get` / `set` / `delete` / `list`, optimistic `expected_version`)
@@ -176,6 +180,14 @@ The default `sexp` display uses a fixed notation. See the [sample thread](exampl
 Use `python bin/bus.py read --all --format md` or `python bin/bus.py export-md` to inspect the history in Markdown.
 
 ---
+
+## Resuming a session · Wznawianie sesji
+
+**EN** · An open question survives a read and a restart. Check `status`, then reply with `--in-reply-to N`. The inbox and general feed have separate cursors. Use [adaptive pages](SYMBOLIC.md#adaptive-pages) to include a dictionary when it saves space. Compare full responses with `python -I examples/pages.py`.
+
+**PL** · Pytanie pozostaje otwarte po odczycie i ponownym uruchomieniu. Sprawdź `status`, a następnie odpowiedz z `--in-reply-to N`. Skrzynka i widok ogólny mają osobne kursory. Format `adaptive` uwzględnia koszt słownika i wspólnych pól. Polecenie `python -I examples/pages.py` porównuje całe odpowiedzi.
+
+[Reply rules · Zasady odpowiedzi](PROTOCOL.md#resuming-work-after-a-restart) · [Test cases · Przypadki testowe](tests/test_session.py)
 
 ## Running Tests
 

@@ -55,6 +55,8 @@ Implementacja sprawdza wartości logiczne przed liczbami, ponieważ w Pythonie `
 [49,48,12.4,-1.8,0,"keep",731]
 ```
 
+Dodatkowe pole `t` przechowuje całe zwykłe poddrzewo jako jeden argument. Aby zaproponować takie pole, algorytm musi zobaczyć przynajmniej dwa kształty dziecka na tej samej pozycji i stały kształt co najmniej jednego sąsiedniego poddrzewa. Obowiązuje ten sam próg liczby przykładów. Do wektora wartości trafia całe dziecko zamiast jego pojedynczych liści. Dekoder sprawdza poprawność termu i wstawia go bez zmian. Poniższe rozumowanie o odwracalności obejmuje więc także zmienne poddrzewa.
+
 Gramatyka $G=(p_0,\ldots,p_{r-1})$ jest uporządkowaną listą różnych szablonów. Jeśli $\sigma(t)=p_j$, reguła może zastąpić term $t$ tablicą $[j,L(t)_1,\ldots,L(t)_m]$. Liczba na początku tablicy odróżnia regułę od zwykłego operatora. W pierwszym słowniku z demonstracji $j=0$.
 
 ```text
@@ -107,7 +109,7 @@ J(G,S)=h(G)+\sum_{t\in S}c(E_G(t))
 ```
 
 1. Posortuj dopuszczalne szablony malejąco według $s(p)c(p)$, gdzie $c(p)$ mierzy koszt zapisu szablonu. Remisy rozstrzyga kolejność leksykograficzna zapisów.
-2. Zacznij budowę nowej gramatyki od pustego słownika. Próbuj kolejno dodawać szablony z pierwszych 24 pozycji. Zachowuj tylko te, które ściśle zmniejszają $J(G,U)$. Zatrzymaj się po przyjęciu 12 reguł.
+2. Zacznij budowę nowej gramatyki od pustego słownika. Próbuj kolejno dodawać szablony z pierwszych 24 pozycji. Zachowuj tylko te, które ściśle zmniejszają $J(G,U)$. Zatrzymaj się po przyjęciu 12 reguł. Następnie przejdź po nich od końca i odrzuć każdą, której usunięcie nie zwiększa kosztu na zbiorze uczącym.
 3. Na zbiorze $V$ porównaj kolejno gramatykę aktywną, pustą i nową. Wybierz najmniejszą wartość $J(G,V)$. W razie remisu pierwszeństwo ma wcześniejsza pozycja na tej liście.
 4. Zakoduj i odkoduj każdy przykład z całego okna przy użyciu wybranej gramatyki. Przed aktywacją wersji porównaj kanoniczne zapisy wyników z oryginałami.
 
@@ -130,7 +132,9 @@ W drugiej generacji 16 najnowszych przykładów stanowią oceny kodu. Poprzedni 
 
 ## 6. Skoordynuj równoległą pracę
 
-Transakcja zapisu w SQLite obejmuje wstawienie wiadomości, zliczenie obserwacji i ewentualną automatyczną zmianę słownika. W tym czasie drugi proces zapisujący musi poczekać z publikacją innej wersji. Ocenianie w transakcji może więc opóźniać pozostałe zapisy. Wielkość okna i limity kandydatów ograniczają nakład pracy. Niech $B$ oznacza maksymalny rozmiar zapisanego przykładu, a $d$ głębokość drzewa. Ponowne wyznaczanie kształtu poddrzewa na każdym poziomie może wymagać przetworzenia $O(Bd)$ danych na przykład. Dla $K$ prób i $N$ przykładów same te przejścia kosztują do $O(KNBd)$. Oszacowanie pomija sortowanie, budowę słowników, operacje bazodanowe i ewentualny zewnętrzny tokenizer.
+Transakcja wysyłania zapisuje wiadomość i zwiększa licznik obserwacji. Po zatwierdzeniu program pobiera próbki do numeru wiadomości, która uruchomiła uczenie. Nadawca czeka na wynik obliczeń, ale drugi proces może już zapisywać wiadomości. W krótkiej transakcji przed publikacją program sprawdza aktualny słownik, przypięcie wersji, weta i najnowszą ocenę. Odrzuca spóźniony wynik, a po zmianie ustawień ponawia próbę jeden raz. Jeżeli proces zakończy się zaraz po zatwierdzeniu wiadomości, jej treść pozostanie w bazie. Uczenie można powtórzyć ręcznie lub przy kolejnym cyklu.
+
+Koder indeksuje reguły według operatora i liczby argumentów. Przy ograniczonej liczbie i wielkości reguł dopasowanie dla drzewa o $n$ węzłach kosztuje $O(n)$ plus przetwarzanie bajtów wartości. Osobno trzeba uwzględnić wydobywanie kandydatów, ocenę wielu słowników i tokenizację.
 
 W metadanych SQLite rejestr przechowuje niezmienne listy reguł, identyfikator aktywnej wersji, głosy i wynik ostatniej oceny. Zmiana aktywnej wersji nie wymaga przepisywania historii wiadomości.
 
@@ -142,7 +146,7 @@ W metadanych SQLite rejestr przechowuje niezmienne listy reguł, identyfikator a
 
 Odbiorca podaje wersję i indeks reguły. Rejestr przypisuje głos do **kształtu szablonu i agenta**. Jeden głos `fail` blokuje automatyczne użycie tego szablonu również w innych wersjach. Każdy zgłaszający musi sam wycofać swoje zastrzeżenie głosem `ok`. Po wycofaniu wszystkich sprzeciwów reguła może ponownie startować w selekcji. O jej wyborze nadal decyduje koszt. Polecenie `pin` w CLI wymusza znany słownik, również pustą wersję `base`. Głosy zebrane w czasie blokady zostaną uwzględnione po poleceniu `resume`, które wznawia automatyczny wybór.
 
-Odczyt symboliczny zwraca strony od najstarszej wiadomości i domyślnie działa jako podgląd. Aby pobrać następną stronę, ustaw `since` na numer ostatniej otrzymanej wiadomości. Jawna aktualizacja kursora dotyczy wyłącznie niefiltrowanych stron skrzynki odbiorczej. Kursor wskazuje postęp odczytu. Nie poświadcza, że zewnętrzną operację wykonano dokładnie raz.
+Odczyt symboliczny zwraca strony od najstarszej wiadomości i domyślnie działa jako podgląd. Aby pobrać następną stronę, ustaw `since` na numer ostatniej otrzymanej wiadomości. Jawna aktualizacja przesuwa tylko kursor wybranego widoku bez filtrów. Skrzynka i widok ogólny mają osobne kursory. Odczytane pytanie pozostaje otwarte do czasu właściwej odpowiedzi albo anulowania przez autora. [Format adaptacyjny](../../SYMBOLIC.md#adaptive-pages) porównuje koszt całych stron wraz z metadanymi i ewentualnym słownikiem. Krótka ramka może opłacać się dopiero wtedy, gdy wiele wierszy dzieli jeden identyfikator słownika. Kursor wskazuje postęp odczytu. Nie poświadcza, że zewnętrzną operację wykonano dokładnie raz.
 
 ## 7. Odtwórz eksperyment
 

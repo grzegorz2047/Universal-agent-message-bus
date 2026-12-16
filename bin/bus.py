@@ -165,6 +165,23 @@ def cmd_send(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_cancel(args: argparse.Namespace) -> int:
+    store = store_mod.BusStore(common.resolve_bus_dir(args.bus_dir))
+    try:
+        print(json.dumps(store.cancel(agent=args.agent or os.environ.get("BUS_FROM", ""), seq=args.seq)))
+    except ValueError as exc:
+        print(f"bus cancel: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _print_page(store, msgs, args):
+    if args.format in ("symbolic", "adaptive"):
+        print(grammar.render(store, msgs, adaptive=args.format == "adaptive", known_version=args.known_version))
+    elif msgs or args.format in ("json", "sexp"):
+        _print_messages(msgs, args.format)
+
+
 def cmd_read(args: argparse.Namespace) -> int:
     bus_dir = common.resolve_bus_dir(args.bus_dir)
     agent = args.agent or os.environ.get("BUS_FROM", "").strip() or None
@@ -182,15 +199,12 @@ def cmd_read(args: argparse.Namespace) -> int:
             act=args.act,
             limit=args.limit,
             update_cursor=args.update_cursor,
-            page=args.format == "symbolic",
+            page=args.format in ("symbolic", "adaptive"),
         )
     except ValueError as exc:
         print(f"bus read: {exc}", file=sys.stderr)
         return 2
-    if args.format == "symbolic":
-        print(grammar.render(store, msgs))
-    elif msgs or args.format in ("json", "sexp"):
-        _print_messages(msgs, args.format)
+    _print_page(store, msgs, args)
     return 0
 
 
@@ -198,17 +212,22 @@ def cmd_wait(args: argparse.Namespace) -> int:
     bus_dir = common.resolve_bus_dir(args.bus_dir)
     agent = args.agent or os.environ.get("BUS_FROM", "").strip() or None
     store = store_mod.BusStore(bus_dir)
-    res = store.wait(
-        agent=agent,
-        since=args.since,
-        to_me_only=args.to_me_only,
-        on_lease_free=args.on_lease_free,
-        min_interval=args.min_interval,
-        max_interval=args.max_interval,
-        timeout=args.timeout,
-        update_cursor=args.update_cursor,
-        parent_pid=args.parent_pid,
-    )
+    try:
+        res = store.wait(
+            agent=agent,
+            since=args.since,
+            to_me_only=args.to_me_only,
+            on_lease_free=args.on_lease_free,
+            min_interval=args.min_interval,
+            max_interval=args.max_interval,
+            timeout=args.timeout,
+            update_cursor=args.update_cursor,
+            parent_pid=args.parent_pid,
+            limit=args.limit,
+        )
+    except ValueError as exc:
+        print(f"bus wait: {exc}", file=sys.stderr)
+        return 2
     if not res["woke"]:
         if res["reason"] == "timeout":
             print("no new message", flush=True)
@@ -217,7 +236,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
     if res["reason"] == "lease_free":
         print(f"lease_free: {res['resource']}", flush=True)
         return 0
-    _print_messages(res["messages"], args.format)
+    _print_page(store, res["messages"], args)
     return 0
 
 
@@ -375,7 +394,7 @@ def cmd_grammar(args: argparse.Namespace) -> int:
     store = store_mod.BusStore(common.resolve_bus_dir(args.bus_dir))
     body = args.body
     try:
-        if args.action in ("encode", "decode") and body is None and not sys.stdin.isatty():
+        if args.action in ("encode", "decode", "decode-page") and body is None and not sys.stdin.isatty():
             body = sys.stdin.buffer.read().decode("utf-8")
         result = grammar.command(store, args.action, body=body, version=args.version,
                                  rule=args.rule, agent=args.agent or os.environ.get("BUS_FROM"), result=args.result)
@@ -455,6 +474,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--format", default="seq", choices=["seq", "sexp", "json"])
     sp.set_defaults(func=cmd_send)
 
+    sp = sub.add_parser("cancel", help="Withdraw a request as its original author")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("--agent", default=None)
+    sp.add_argument("--seq", type=int, required=True)
+    sp.set_defaults(func=cmd_cancel)
+
     # read
     sp = sub.add_parser("read", help="Read unread or filtered messages")
     sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
@@ -469,7 +494,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--act", default=None)
     sp.add_argument("--limit", type=int, default=0)
     sp.add_argument("--update-cursor", action="store_true")
-    sp.add_argument("--format", default="sexp", choices=["sexp", "compact", "md", "json", "symbolic"])
+    sp.add_argument("--known-version", help="Adaptive page dictionary already cached by this reader")
+    sp.add_argument("--format", default="sexp", choices=["sexp", "compact", "md", "json", "symbolic", "adaptive"])
     sp.set_defaults(func=cmd_read)
 
     # wait
@@ -484,7 +510,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--timeout", type=float, default=600.0)
     sp.add_argument("--update-cursor", action="store_true")
     sp.add_argument("--parent-pid", type=int, default=None)
-    sp.add_argument("--format", default="sexp", choices=["sexp", "compact", "md", "json"])
+    sp.add_argument("--limit", type=int, default=0)
+    sp.add_argument("--known-version", help="Adaptive page dictionary already cached by this reader")
+    sp.add_argument("--format", default="sexp", choices=["sexp", "compact", "md", "json", "symbolic", "adaptive"])
     sp.set_defaults(func=cmd_wait)
 
     # search
@@ -556,8 +584,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("grammar", help="Learn versioned symbolic rules, or encode/decode one term")
     sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
-    sp.add_argument("action", choices=["show", "history", "preview", "evolve", "pin", "resume", "encode", "decode", "feedback"])
-    sp.add_argument("--body", help="Term or frame (defaults to stdin for encode/decode)")
+    sp.add_argument("action", choices=["show", "history", "preview", "evolve", "pin", "resume", "encode", "decode", "decode-page", "feedback"])
+    sp.add_argument("--body", help="Term, frame or page (defaults to stdin)")
     sp.add_argument("--version", help="Grammar ID for show, encode, feedback or pin (base for no rules)")
     sp.add_argument("--rule", type=int, help="Zero-based rule index for feedback")
     sp.add_argument("--agent", help="Agent submitting feedback (default: BUS_FROM)")

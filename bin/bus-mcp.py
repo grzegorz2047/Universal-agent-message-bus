@@ -46,6 +46,13 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "bus_cancel",
+        "description": "Withdraw a request written by the configured server identity. Keeps history.",
+        "inputSchema": {"type": "object", "properties": {
+            "seq": {"type": "integer", "minimum": 1}
+        }, "required": ["seq"], "additionalProperties": False},
+    },
+    {
         "name": "bus_send",
         "description": (
             "Publish an immutable message to the bus with schema validation, hard turn-cap & "
@@ -89,8 +96,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "bus_read",
         "description": (
-            "Read unread or filtered messages. The symbolic format returns oldest-first pages with "
-            "versioned symbolic bodies. Only unfiltered inbox pages can advance the cursor in this format."
+            "Read messages. symbolic and adaptive preview oldest-first pages. Adaptive pages decode "
+            "via bus_grammar decode-page. Only unfiltered reads can advance the chosen inbox or feed."
         ),
         "inputSchema": {
             "type": "object",
@@ -105,8 +112,9 @@ TOOLS: list[dict[str, Any]] = [
                 "trace_id": {"type": "string"},
                 "act": {"type": "string"},
                 "limit": {"type": "integer", "default": 20},
-                "update_cursor": {"type": "boolean", "description": "Defaults to false for symbolic preview and true otherwise."},
-                "format": {"type": "string", "enum": ["sexp", "compact", "md", "json", "symbolic"], "default": "sexp"},
+                "update_cursor": {"type": "boolean", "description": "Defaults to false for symbolic and adaptive preview and true otherwise."},
+                "known_version": {"type": "string", "description": "Adaptive dictionary ID already cached"},
+                "format": {"type": "string", "enum": ["sexp", "compact", "md", "json", "symbolic", "adaptive"], "default": "sexp"},
             },
         },
     },
@@ -125,7 +133,9 @@ TOOLS: list[dict[str, Any]] = [
                 "on_lease_free": {"type": "string", "description": "Also wake up if this resource lease becomes free."},
                 "timeout": {"type": "number", "default": 60.0},
                 "update_cursor": {"type": "boolean", "default": False},
-                "format": {"type": "string", "enum": ["sexp", "compact", "json"], "default": "sexp"},
+                "known_version": {"type": "string", "description": "Adaptive dictionary ID already cached"},
+                "limit": {"type": "integer", "minimum": 0, "default": 0},
+                "format": {"type": "string", "enum": ["sexp", "compact", "md", "json", "symbolic", "adaptive"], "default": "sexp"},
             },
         },
     },
@@ -206,7 +216,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "bus_grammar",
         "description": (
-            "Inspect and evolve symbolic terms. show returns typed templates (n number, s string, b bool, z null). "
+            "Inspect and evolve symbolic terms. show returns typed templates (n number, s string, b bool, z null, t uncoded subtree). "
             "A frame @ID [rule,...leaves] uses a zero-based rule and depth-first leaves. "
             "Use decode before acting on unfamiliar frames. preview is read-only. evolve may activate validated rules. "
             "For feedback supply version, rule and result. A fail retires that rule unless pinned."
@@ -214,11 +224,11 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["show", "history", "preview", "evolve", "encode", "decode", "feedback"]},
+                "action": {"type": "string", "enum": ["show", "history", "preview", "evolve", "encode", "decode", "decode-page", "feedback"]},
                 "version": {"type": "string", "description": "Grammar ID for show, encode or feedback"},
                 "rule": {"type": "integer", "minimum": 0},
                 "result": {"type": "string", "enum": ["ok", "fail"]},
-                "body": {"type": "string", "description": "JSON term or frame for encode/decode"},
+                "body": {"type": "string", "description": "JSON term, frame or adaptive page for decode-page"},
             },
             "required": ["action"],
         },
@@ -308,13 +318,22 @@ class BusMCPServer:
         try:
             if name == "bus_grammar":
                 action = str(args["action"])
-                if action not in ("show", "history", "preview", "evolve", "encode", "decode", "feedback"):
+                if action not in ("show", "history", "preview", "evolve", "encode", "decode", "decode-page", "feedback"):
                     raise ValueError("unsupported grammar action")
                 result = grammar.command(self.store, action, body=args.get("body"), version=args.get("version"),
                                          rule=args.get("rule"), agent=self._resolve_agent(None), result=args.get("result"))
                 if "body" in result:
                     return result["body"], False
                 return json.dumps(result, ensure_ascii=False, separators=(",", ":")), False
+
+            if name == "bus_cancel":
+                author = self._resolve_agent(None)
+                if not author or "agent" in args:
+                    raise ValueError("bus_cancel requires a server identity and accepts no agent override")
+                if type(args["seq"]) is not int or args["seq"] < 1:
+                    raise ValueError("expected a positive sequence number")
+                result = self.store.cancel(agent=author, seq=args["seq"])
+                return json.dumps(result), False
 
             if name == "bus_status":
                 agent = self._resolve_agent(args.get("agent"))
@@ -357,7 +376,7 @@ class BusMCPServer:
 
             if name == "bus_read":
                 agent = self._resolve_agent(args.get("agent"))
-                symbolic = args.get("format") == "symbolic"
+                symbolic = args.get("format") in ("symbolic", "adaptive")
                 update_cursor = bool(args.get("update_cursor", not symbolic)) and (agent is not None)
                 msgs = self.store.read(
                     agent=agent,
@@ -374,7 +393,8 @@ class BusMCPServer:
                     page=symbolic,
                 )
                 if symbolic:
-                    return grammar.render(self.store, msgs), False
+                    return grammar.render(self.store, msgs, adaptive=args["format"] == "adaptive",
+                                          known_version=args.get("known_version")), False
                 return self._format_messages(msgs, args.get("format", "sexp")), False
 
             if name == "bus_wait":
@@ -385,6 +405,7 @@ class BusMCPServer:
                     to_me_only=bool(args.get("to_me_only", True)),
                     on_lease_free=args.get("on_lease_free"),
                     timeout=float(args.get("timeout", 60.0)),
+                    limit=int(args.get("limit", 0)),
                     update_cursor=bool(args.get("update_cursor", False)),
                 )
                 fmt = args.get("format", "sexp")
@@ -394,6 +415,9 @@ class BusMCPServer:
                     return f"(wait :woke false :reason {res['reason']})", False
                 if res["reason"] == "lease_free":
                     return f"(wait :woke true :reason lease_free :resource {res['resource']})", False
+                if fmt in ("symbolic", "adaptive"):
+                    return grammar.render(self.store, res["messages"], adaptive=fmt == "adaptive",
+                                          known_version=args.get("known_version")), False
                 return self._format_messages(res["messages"], fmt), False
 
             if name == "bus_search":

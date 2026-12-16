@@ -55,6 +55,8 @@ The implementation checks booleans before numbers because Python treats `bool` a
 [49,48,12.4,-1.8,0,"keep",731]
 ```
 
+The additional slot `t` captures a complete ordinary subtree as one argument. To propose it the learner observes at least two shapes at one child position with another structured sibling held fixed. The same support threshold applies. For this slot the leaf vector contains the entire child in place of its individual leaves. The decoder validates it as a term and inserts it unchanged. This extends the reconstruction argument below to varying subtrees.
+
 A grammar $G=(p_0,\ldots,p_{r-1})$ is an ordered list of distinct templates. If $\sigma(t)=p_j$, a production can replace $t$ with $[j,L(t)_1,\ldots,L(t)_m]$. The numeric head distinguishes a production from an ordinary operator. In the first demo dictionary, $j=0$.
 
 ```text
@@ -107,7 +109,7 @@ J(G,S)=h(G)+\sum_{t\in S}c(E_G(t))
 ```
 
 1. Rank eligible shapes by decreasing $s(p)c(p)$, where $c(p)$ measures the serialized shape. Break ties by the serialized text.
-2. Start a new candidate at the empty grammar. Try appending each of the top 24 shapes in order. Keep an addition only when it strictly decreases $J(G,U)$. Stop at 12 rules.
+2. Start a new candidate at the empty grammar. Try appending each of the top 24 shapes in order. Keep an addition only when it strictly decreases $J(G,U)$. Stop at 12 rules. Visit the retained rules in reverse order and remove each one whose removal does not increase training cost.
 3. Compare the active grammar, the empty grammar and the candidate on $V$. Choose the smallest $J(G,V)$, breaking ties in that order.
 4. Encode and decode every sample with the winner. Compare the canonical serializations before publishing the version.
 
@@ -130,7 +132,9 @@ In generation two the latest 16 examples are reviews. The previous grammar has n
 
 ## 6. Coordinate concurrent agents
 
-The SQLite write transaction includes insertion, observation counting and any automatic dictionary change. A second writer cannot simultaneously publish another version in that transaction. Evaluation inside the transaction can delay writers. The sample window and candidate limits bound the work. In a straightforward complexity estimate, let $B$ be the maximum serialized example size and $d$ the depth. Rebuilding subtree shapes at each ancestor can visit $O(Bd)$ data per example. Trying $K$ candidates across $N$ examples costs up to $O(KNBd)$ for these traversals, excluding sorting, dictionary construction, storage and any external tokenizer.
+The send transaction stores the message and increments the observation count. After commit the learner copies its window, ending at the triggering sequence. It computes the result outside the writer transaction. The sender waits for this computation, while another writer can post a message. Before publishing, the learner checks the current version, pin, vetoes and latest evaluation under a short write lock. It discards superseded results and retries a changed configuration once. If a process stops after the send commits, the message survives. A manual evaluation or the next interval can retrain the grammar.
+
+The encoder indexes templates by operator and arity. With the number and size of rules bounded, matching takes $O(n)$ work on a tree of $n$ nodes, plus the cost of processing literal bytes. Candidate extraction, scoring multiple dictionaries and tokenization are separate costs.
 
 The registry stores immutable rule lists, an active ID, votes and the last evaluation in SQLite metadata. The current version can change without rewriting previously stored bodies.
 
@@ -142,7 +146,7 @@ The registry stores immutable rule lists, an active ID, votes and the last evalu
 
 Feedback identifies a version and rule index, then the registry records a vote by **shape and agent**. A single `fail` blocks automatic reuse of that shape across versions. Each objecting agent must clear its own vote with `ok`. Eligibility returns immediately once all objections clear. Selection still depends on cost. CLI `pin` forces a known dictionary, including `base`. Votes accumulate while pinned. `resume` applies pending vetoes and restores automatic selection.
 
-Symbolic reads return oldest-first pages and default to preview. For the next page, set `since` to the last returned sequence. Explicit cursor updates apply only to unfiltered inbox pages. A cursor tracks progress through messages. It cannot certify that an external action completed exactly once.
+Symbolic reads return oldest-first pages and default to preview. For the next page, set `since` to the last returned sequence. Explicit updates advance only the selected unfiltered inbox or feed. Reading a request leaves it open until a qualifying response or cancellation. The [adaptive page codec](../../SYMBOLIC.md#adaptive-pages) compares estimated costs including envelope fields and any dictionary needed by the reader. A short frame can be uneconomical alone but worthwhile when multiple rows share a dictionary ID. A cursor tracks progress through messages. It cannot certify that an external action completed exactly once.
 
 ## 7. Reproduce the result
 

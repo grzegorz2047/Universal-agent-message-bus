@@ -259,7 +259,7 @@ def format_sexp_status(snapshot: dict[str, Any]) -> str:
     cursors = snapshot.get("cursors") or []
     if cursors:
         cur_items = " ".join(
-            f"({_sexp_atom(c['agent'])} :seq {c['last_seq']} :st {_sexp_atom(c['status'])})"
+            f"({_sexp_atom(c['agent'])} :seq {c['last_seq']} :inbox {c.get('inbox_seq', c['last_seq'])} :st {_sexp_atom(c['status'])})"
             for c in cursors
         )
         lines.append(f"  (agents {cur_items})")

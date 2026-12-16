@@ -19,11 +19,13 @@ import datetime
 import hashlib
 import importlib.util
 import json
+import logging
 import os
 import random
 import re
 import sqlite3
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -179,6 +181,7 @@ class BusStore:
         self.bus_dir = Path(bus_dir).expanduser().resolve()
         self.db_path = self.bus_dir / "bus.db"
         self._fts_enabled: bool | None = None
+        self._ready = False
 
     def _connect(self) -> sqlite3.Connection:
         self.bus_dir.mkdir(parents=True, exist_ok=True)
@@ -281,9 +284,18 @@ class BusStore:
             "CREATE INDEX IF NOT EXISTS idx_messages_from_seq ON messages(from_agent, seq)",
             "CREATE INDEX IF NOT EXISTS idx_messages_needs_reply ON messages(needs_reply, seq)",
             """
+            CREATE TABLE IF NOT EXISTS reply_cancellations (
+                seq INTEGER PRIMARY KEY REFERENCES messages(seq),
+                cancelled_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_messages_parent ON messages(in_reply_to,seq) WHERE in_reply_to IS NOT NULL",
+            """
             CREATE TABLE IF NOT EXISTS cursors (
                 agent TEXT PRIMARY KEY,
                 last_seq INTEGER NOT NULL DEFAULT 0,
+                inbox_seq INTEGER NOT NULL DEFAULT 0,
+                wait_id TEXT,
                 updated_at TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'idle',
                 meta_json TEXT NOT NULL DEFAULT '{}'
@@ -358,6 +370,15 @@ class BusStore:
             for stmt in schema_stmts:
                 conn.execute(stmt)
 
+            # Older v2 databases had one cursor. Preserve their high-water mark
+            # in both views. The write transaction serializes concurrent upgrades.
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(cursors)")}
+            if "inbox_seq" not in columns:
+                conn.execute("ALTER TABLE cursors ADD COLUMN inbox_seq INTEGER NOT NULL DEFAULT 0")
+                conn.execute("UPDATE cursors SET inbox_seq=last_seq")
+            if "wait_id" not in columns:
+                conn.execute("ALTER TABLE cursors ADD COLUMN wait_id TEXT")
+
             # Set up FTS5 virtual table + triggers if compiled into this Python's sqlite3.
             try:
                 for stmt in fts_stmts:
@@ -385,9 +406,17 @@ class BusStore:
                     (clean, ts),
                 )
 
+        self._ready = True
+
     def ensure_initialized(self) -> None:
-        if not self.db_path.is_file():
-            self.init()
+        if self._ready:
+            return
+        if self.db_path.is_file():
+            with self._read_conn() as conn:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reply_cancellations'").fetchone():
+                    self._ready = True
+                    return
+        self.init()
 
     def _get_meta(self, conn: sqlite3.Connection, key: str, default: str) -> str:
         row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
@@ -793,8 +822,7 @@ class BusStore:
                 ),
             )
             seq = int(cur.lastrowid)
-            if symbolic:
-                grammar.observe(conn)
+            learn = symbolic and grammar.observe(conn)
             if not resolved_trace:
                 resolved_trace = f"t-{seq}"
                 conn.execute("UPDATE messages SET trace_id = ? WHERE seq = ?", (resolved_trace, seq))
@@ -804,13 +832,20 @@ class BusStore:
                 """
                 INSERT INTO cursors(agent, last_seq, updated_at, status)
                 VALUES (?, 0, ?, 'working')
-                ON CONFLICT(agent) DO UPDATE SET updated_at = excluded.updated_at, status = 'working'
+                ON CONFLICT(agent) DO UPDATE SET updated_at = excluded.updated_at, status = 'working', wait_id = NULL
                 """,
                 (clean_sender, ts),
             )
 
             row = conn.execute("SELECT * FROM messages WHERE seq = ?", (seq,)).fetchone()
             msg = self._row_to_msg(row)
+
+        if learn:
+            try:
+                grammar.evolve(self, through_seq=seq)
+            except (ValueError, sqlite3.Error) as exc:
+                # The message has committed. Retrying the send would duplicate it.
+                logging.getLogger(__name__).warning("message #%s saved, grammar update skipped: %s", seq, exc)
 
         if eff_mirror:
             self._write_mirror_md(msg)
@@ -848,28 +883,24 @@ class BusStore:
         update_cursor: bool = False,
         page: bool = False,
     ) -> list[dict[str, Any]]:
-        """Read messages with indexed SQLite filtering and atomic cursor advancement."""
+        """Read one snapshot. Cursor-consuming reads always take the oldest page."""
         self.ensure_initialized()
         clean_agent = common.validate_agent_name(agent, "agent") if agent else None
         if update_cursor and not clean_agent:
             raise ValueError("update_cursor=True requires agent")
-
+        if limit < 0:
+            raise ValueError("limit must be nonnegative")
+        filtered = read_all or since is not None or topic or trace_id or act or needs_reply_only
+        consume = update_cursor and not filtered
         with self._read_conn() as conn:
+            conn.execute("BEGIN")
             cursor_seq = 0
             if clean_agent and not read_all and since is None:
-                row = conn.execute("SELECT last_seq FROM cursors WHERE agent = ?", (clean_agent,)).fetchone()
+                row = conn.execute("SELECT last_seq,inbox_seq FROM cursors WHERE agent=?", (clean_agent,)).fetchone()
                 if row:
-                    cursor_seq = int(row["last_seq"])
-
-            clauses: list[str] = []
-            params: list[Any] = []
-            if not read_all:
-                min_seq = since if since is not None else cursor_seq
-                clauses.append("seq > ?")
-                params.append(min_seq)
-            if clean_agent and not include_self:
-                clauses.append("from_agent != ?")
-                params.append(clean_agent)
+                    cursor_seq = row["inbox_seq" if to_me_only else "last_seq"]
+            clauses = ["seq > ?"]
+            params = [0 if read_all else (since if since is not None else cursor_seq)]
             if needs_reply_only:
                 clauses.append("needs_reply = 1")
             if topic:
@@ -879,67 +910,41 @@ class BusStore:
                 clauses.append("trace_id = ?")
                 params.append(trace_id.strip())
             if act:
-                norm_act, _ = normalize_act_and_kind(act)
                 clauses.append("act = ?")
-                params.append(norm_act)
+                params.append(normalize_act_and_kind(act)[0])
 
-            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-            query = conn.execute(f"SELECT * FROM messages {where} ORDER BY seq ASC", params)
-            if page:
-                # The adaptive client consumes ordered pages. Check recipients
-                # before counting rows and never acknowledge a concurrent insert.
-                msgs = []
-                for row in query:
-                    msg = self._row_to_msg(row)
-                    if clean_agent and to_me_only and not common.is_addressed_to(msg, clean_agent):
-                        continue
-                    msgs.append(msg)
-                    if limit > 0 and len(msgs) == limit:
-                        break
-                query.close()
-                filtered = read_all or since is not None or topic or trace_id or act or needs_reply_only
-                if update_cursor and clean_agent and msgs and not filtered:
-                    self.set_cursor(clean_agent, msgs[-1]["seq"], status="idle")
-                return msgs
-            rows = query.fetchall()
-            latest_row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM messages").fetchone()
-            latest_seq = int(latest_row["m"]) if latest_row else 0
+            # The last inspected row bounds the cursor, including skipped
+            # recipients. Never use MAX(seq) from a later snapshot.
+            scanned = cursor_seq
+            msgs = []
+            query = conn.execute("SELECT * FROM messages WHERE " + " AND ".join(clauses) + " ORDER BY seq", params)
+            for row in query:
+                scanned = row["seq"]
+                if clean_agent and not include_self and row["from_agent"] == clean_agent:
+                    continue
+                if clean_agent and to_me_only and not common.is_addressed_to({"to": json.loads(row["to_agents"])}, clean_agent):
+                    continue
+                msgs.append(self._row_to_msg(row))
+                if (page or consume) and limit and len(msgs) == limit:
+                    break
+        if consume and scanned > cursor_seq:
+            self.set_cursor(clean_agent, scanned, inbox=to_me_only)
+        return msgs[-limit:] if limit else msgs
 
-        msgs = [self._row_to_msg(r) for r in rows]
-        if clean_agent and to_me_only:
-            msgs = [m for m in msgs if common.is_addressed_to(m, clean_agent)]
-
-        truncated = False
-        if limit > 0 and len(msgs) > limit:
-            msgs = msgs[-limit:]
-            truncated = True
-
-        if update_cursor and clean_agent:
-            if truncated:
-                new_cursor = max((int(m["seq"]) for m in msgs), default=cursor_seq)
-            elif topic or trace_id or act or needs_reply_only:
-                new_cursor = max((int(m["seq"]) for m in msgs), default=cursor_seq)
-            else:
-                new_cursor = max(cursor_seq, latest_seq)
-            self.set_cursor(clean_agent, new_cursor, status="idle")
-
-        return msgs
-
-    def set_cursor(self, agent: str, last_seq: int, status: str = "idle") -> None:
+    def set_cursor(self, agent: str, last_seq: int, status: str = "idle", *, inbox: bool = False) -> None:
         self.ensure_initialized()
         clean = common.validate_agent_name(agent, "agent")
-        ts = now_iso()
+        column = "inbox_seq" if inbox else "last_seq"
         with self._write_tx() as conn:
             conn.execute(
-                """
-                INSERT INTO cursors(agent, last_seq, updated_at, status)
+                f"""
+                INSERT INTO cursors(agent, {column}, updated_at, status)
                 VALUES (?, ?, ?, ?)
                 ON CONFLICT(agent) DO UPDATE SET
-                    last_seq = MAX(cursors.last_seq, excluded.last_seq),
-                    updated_at = excluded.updated_at,
-                    status = excluded.status
+                    {column} = MAX(cursors.{column}, excluded.{column}),
+                    updated_at = excluded.updated_at, status = excluded.status, wait_id = NULL
                 """,
-                (clean, int(last_seq), ts, status),
+                (clean, int(last_seq), now_iso(), status),
             )
 
     def search(self, query: str, *, limit: int = 20, topic: str | None = None) -> list[dict[str, Any]]:
@@ -993,6 +998,27 @@ class BusStore:
                     ).fetchall()
                 return [self._row_to_msg(r) for r in rows]
 
+    @contextlib.contextmanager
+    def _waiting(self, agent: str | None):
+        if not agent:
+            yield
+            return
+        token = uuid.uuid4().hex
+        with self._write_tx() as conn:
+            conn.execute("""
+                INSERT INTO cursors(agent, updated_at, status, wait_id)
+                VALUES (?, ?, 'waiting', ?)
+                ON CONFLICT(agent) DO UPDATE SET updated_at=excluded.updated_at,
+                    status='waiting', wait_id=excluded.wait_id
+            """, (agent, now_iso(), token))
+        try:
+            yield
+        finally:
+            # A send or a second wait may already own the presence indicator.
+            with self._write_tx() as conn:
+                conn.execute("UPDATE cursors SET status='idle', wait_id=NULL, updated_at=? "
+                             "WHERE agent=? AND wait_id=?", (now_iso(), agent, token))
+
     def wait(
         self,
         *,
@@ -1005,61 +1031,52 @@ class BusStore:
         timeout: float = 600.0,
         update_cursor: bool = False,
         parent_pid: int | None = None,
+        limit: int = 0,
     ) -> dict[str, Any]:
         """Low-latency adaptive SQLite watcher (wakes on new peer messages or resource lease release)."""
         self.ensure_initialized()
         clean_agent = common.validate_agent_name(agent, "agent") if agent else None
-        if clean_agent:
-            with self._write_tx() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO cursors(agent, last_seq, updated_at, status)
-                    VALUES (?, 0, ?, 'waiting')
-                    ON CONFLICT(agent) DO UPDATE SET updated_at = excluded.updated_at, status = 'waiting'
-                    """,
-                    (clean_agent, now_iso()),
-                )
-
-        if since is None:
+        if update_cursor and not clean_agent:
+            raise ValueError("update_cursor=True requires agent")
+        if not clean_agent and since is None:
             with self._read_conn() as conn:
-                if clean_agent:
-                    row = conn.execute("SELECT last_seq FROM cursors WHERE agent = ?", (clean_agent,)).fetchone()
-                    start_seq = int(row["last_seq"]) if row else 0
-                else:
-                    row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM messages").fetchone()
-                    start_seq = int(row["m"]) if row else 0
-        else:
-            start_seq = since
+                since = conn.execute("SELECT COALESCE(MAX(seq),0) FROM messages").fetchone()[0]
 
         deadline = time.monotonic() + max(timeout, 0.0)
         sleep_s = max(0.05, min(min_interval, max_interval))
         cap_s = max(sleep_s, max_interval)
 
-        while True:
-            if parent_pid is not None and not common.pid_alive(parent_pid):
-                return {"woke": False, "reason": "parent_exited", "messages": [], "lease_free": False}
+        with self._waiting(clean_agent):
+            while True:
+                if parent_pid is not None and not common.pid_alive(parent_pid):
+                    return {"woke": False, "reason": "parent_exited", "messages": [], "lease_free": False}
 
-            msgs = self.read(
-                agent=clean_agent,
-                since=start_seq,
-                include_self=False,
-                to_me_only=to_me_only,
-                update_cursor=update_cursor,
-            )
-            if msgs:
-                return {"woke": True, "reason": "messages", "messages": msgs, "lease_free": False}
+                msgs = self.read(
+                    agent=clean_agent,
+                    since=since, page=True, limit=limit,
+                    include_self=False,
+                    to_me_only=to_me_only,
+                    update_cursor=False,
+                )
+                if msgs:
+                    if update_cursor and since is None:
+                        with self._write_tx() as conn:
+                            column = "inbox_seq" if to_me_only else "last_seq"
+                            conn.execute(f"UPDATE cursors SET {column}=MAX({column},?) WHERE agent=?",
+                                         (msgs[-1]["seq"], clean_agent))
+                    return {"woke": True, "reason": "messages", "messages": msgs, "lease_free": False}
 
-            if on_lease_free:
-                active = self.get_lease(on_lease_free)
-                if active is None:
-                    return {"woke": True, "reason": "lease_free", "messages": [], "lease_free": True, "resource": on_lease_free}
+                if on_lease_free:
+                    active = self.get_lease(on_lease_free)
+                    if active is None:
+                        return {"woke": True, "reason": "lease_free", "messages": [], "lease_free": True, "resource": on_lease_free}
 
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return {"woke": False, "reason": "timeout", "messages": [], "lease_free": False}
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return {"woke": False, "reason": "timeout", "messages": [], "lease_free": False}
 
-            time.sleep(min(sleep_s, remaining))
-            sleep_s = min(cap_s, sleep_s * 1.4)
+                time.sleep(min(sleep_s, remaining))
+                sleep_s = min(cap_s, sleep_s * 1.4)
 
     # ------------------------------------------------------------------
     # Atomic Resource Leases (with TTL + Dead-PID Auto-Reaping)
@@ -1293,14 +1310,57 @@ class BusStore:
     # ------------------------------------------------------------------
     # Operational Snapshot & V1 Migration / Export
     # ------------------------------------------------------------------
+    def cancel(self, *, agent: str, seq: int) -> dict:
+        """Withdraw a request for every recipient. Keep both the request and its replies."""
+        self.ensure_initialized()
+        agent = common.validate_agent_name(agent)
+        with self._write_tx() as conn:
+            row = conn.execute("SELECT from_agent, needs_reply FROM messages WHERE seq=?", (seq,)).fetchone()
+            if not row or not row["needs_reply"] or row["from_agent"] != agent:
+                raise ValueError("only the author of a needs_reply message can cancel it")
+            conn.execute("INSERT OR IGNORE INTO reply_cancellations VALUES (?,?)", (seq, now_iso()))
+        return {"cancelled": seq}
+
+    @staticmethod
+    def _pending(conn: sqlite3.Connection, agent: str) -> list[dict]:
+        """Resolve obligations from the immutable log, independently of read cursors."""
+        rows = conn.execute("""
+            SELECT q.seq, q.from_agent, q.topic, q.act, q.to_agents,
+                   r.from_agent AS responder, r.to_agents AS reply_to
+            FROM messages q
+            LEFT JOIN messages r ON r.in_reply_to=q.seq AND r.seq>q.seq
+                AND r.act IN ('ans','rev','ana','prop','esc')
+                AND r.from_agent!=q.from_agent
+            WHERE q.needs_reply=1 AND q.from_agent!=?
+              AND NOT EXISTS (SELECT 1 FROM reply_cancellations c WHERE c.seq=q.seq)
+            ORDER BY q.seq
+        """, (agent,))
+        pending = []
+        last_seq = None
+        for row in rows:
+            if row["seq"] != last_seq:
+                last_seq = row["seq"]
+                recipients = [v.lower() for v in json.loads(row["to_agents"])]
+                broadcast = not recipients or "all" in recipients or "*" in recipients
+                opened = broadcast or agent in recipients
+                if opened:
+                    pending.append({"seq": last_seq, "from": row["from_agent"],
+                                    "topic": row["topic"], "act": row["act"]})
+            if opened and row["responder"] and (broadcast or row["responder"] == agent):
+                if common.is_addressed_to({"to": json.loads(row["reply_to"])}, row["from_agent"]):
+                    pending.pop()
+                    opened = False
+        return pending
+
     def status(self, *, agent: str | None = None) -> dict[str, Any]:
-        """Single-query operational briefing: active leases, blackboard, cursors, unread & pending replies."""
+        """Operational briefing: active leases, blackboard, cursors, unread & pending replies."""
         self.ensure_initialized()
         clean_agent = common.validate_agent_name(agent, "agent") if agent else None
         leases = self.list_leases()
         state = self.list_state()
 
         with self._read_conn() as conn:
+            conn.execute("BEGIN")
             latest_seq = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM messages").fetchone()[0])
             total_msgs = int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
             total_blobs = int(conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
@@ -1308,11 +1368,19 @@ class BusStore:
                 {
                     "agent": r["agent"],
                     "last_seq": int(r["last_seq"]),
+                    "inbox_seq": int(r["inbox_seq"]),
                     "updated_at": r["updated_at"],
                     "status": r["status"],
                 }
                 for r in conn.execute("SELECT * FROM cursors ORDER BY agent ASC").fetchall()
             ]
+
+            if clean_agent:
+                inbox = next((c["inbox_seq"] for c in cursors if c["agent"] == clean_agent), 0)
+                unread = sum(common.is_addressed_to({"to": json.loads(r[0])}, clean_agent)
+                             for r in conn.execute("SELECT to_agents FROM messages WHERE seq>? AND from_agent!=?",
+                                                   (inbox, clean_agent)))
+                pending = self._pending(conn, clean_agent)
 
         snap: dict[str, Any] = {
             "latest_seq": latest_seq,
@@ -1323,15 +1391,8 @@ class BusStore:
             "cursors": cursors,
         }
         if clean_agent:
-            unread = self.read(agent=clean_agent, to_me_only=True, include_self=False)
-            pending = [m for m in unread if m["needs_reply"]]
-            snap["agent"] = clean_agent
-            snap["unread_count"] = len(unread)
-            snap["pending_reply_count"] = len(pending)
-            snap["pending_replies"] = [
-                {"seq": m["seq"], "from": m["from"], "topic": m["topic"], "act": m["act"]}
-                for m in pending
-            ]
+            snap.update(agent=clean_agent, unread_count=unread, pending_reply_count=len(pending),
+                        pending_replies=pending)
         return snap
 
     def export_markdown(self, out_dir: Path | None = None, since: int = 0) -> int:
@@ -1484,11 +1545,12 @@ class BusStore:
                     mapped_cur = orig_seq_to_new.get(orig_cur, min(orig_cur, imported))
                     conn.execute(
                         """
-                        INSERT INTO cursors(agent, last_seq, updated_at, status)
-                        VALUES (?, ?, ?, 'idle')
-                        ON CONFLICT(agent) DO UPDATE SET last_seq = MAX(cursors.last_seq, excluded.last_seq)
+                        INSERT INTO cursors(agent, last_seq, inbox_seq, updated_at, status)
+                        VALUES (?, ?, ?, ?, 'idle')
+                        ON CONFLICT(agent) DO UPDATE SET last_seq = MAX(cursors.last_seq, excluded.last_seq),
+                            inbox_seq = MAX(cursors.inbox_seq, excluded.inbox_seq)
                         """,
-                        (agent, mapped_cur, now_iso()),
+                        (agent, mapped_cur, mapped_cur, now_iso()),
                     )
 
             total_blobs = int(conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])

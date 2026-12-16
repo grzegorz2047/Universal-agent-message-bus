@@ -97,3 +97,9 @@ Program tworzy tymczasową bazę, którą usuwa po zakończeniu. Nie wymaga kont
 | `OK: old frame decodes exactly after evolution and veto.` | Program odtworzył pełną treść raportu z próby 49 bez zmian. |
 
 [Prześledź obliczenia i dowód](theory.md) · [Sprawdź polecenia programu](../../SYMBOLIC.md) · [Zobacz kod demonstracji](../../examples/evolve.py)
+
+## Co się stanie po przerwie w pracy
+
+Jeśli model przeczyta pytanie i zamknie program, po ponownym uruchomieniu znajdzie je na liście spraw oczekujących w `status`. Potwierdzenie odbioru nadal pozostawia pytanie otwarte. Odpowiedź powiązana z numerem pytania zamyka sprawę, a autor może ją też wycofać. Skrzynka i widok całej rozmowy zapamiętują osobno miejsca, w których skończyliśmy czytać.
+
+Przy wielu podobnych raportach program potrafi zapisać powtarzające się pola raz dla całej grupy. Jeśli zmienia się cała sekcja raportu, może wstawić ją w formularz w jednym miejscu. Format `adaptive` porównuje koszt kilku zapisów. Przy krótkiej wiadomości może wybrać zwykłą listę. Przykład można uruchomić poleceniem `python -I examples/pages.py`.

@@ -7,6 +7,7 @@ from typing import Any
 
 import bus_common as common
 import bus_language as lang
+import bus_pages
 
 INTERVAL = 32
 WINDOW = 128
@@ -94,47 +95,66 @@ def _feedback(conn, version, rule, agent, result) -> dict:
     return {"active": load(conn).version, "blocked": shape in _blocked(conn), "pinned": pinned}
 
 
-def _evolve(conn, *, preview: bool = False) -> dict:
-    active = load(conn)
-    rows = conn.execute(
-        "SELECT seq,body FROM messages WHERE dialect='symbolic' ORDER BY seq DESC LIMIT ?",
-        (WINDOW,),
-    ).fetchall()
-    samples = [lang.parse(row[1]) for row in reversed(rows)]
-    blocked = _blocked(conn)
-    winner, report = lang.evolve(samples, active, blocked=blocked)
-    report["blocked"] = len(blocked)
-    report.update(metric="lexical_proxy", through_seq=rows[0][0] if rows else 0,
-                  rules=len(winner.rules), preview=preview)
-    if preview:
-        return dict(report, proposal=winner.describe())
-    if _get(conn, PIN, "0") == "1":
-        raise ValueError("grammar is pinned, use grammar resume in the CLI")
-    if winner.version != active.version:
-        _activate(conn, winner, report["through_seq"])
-    _set(conn, LAST, lang.dump(report))
-    return report
+def evolving_state(conn):
+    return (load(conn), _blocked(conn), _get(conn, PIN, "0") == "1",
+            json.loads(_get(conn, LAST, "{}")).get("through_seq", 0))
 
 
-def observe(conn) -> None:
-    """Called in the same transaction as a validated symbolic INSERT."""
+def evolve(store, *, preview: bool = False, through_seq: int | None = None) -> dict:
+    """Learn outside the writer transaction. Never publish over a pin, veto or newer result."""
+    for _ in range(2):
+        with store._read_conn() as conn:
+            conn.execute("BEGIN")
+            active, blocked, pinned, last_seq = evolving_state(conn)
+            if pinned and not preview:
+                if through_seq is not None:
+                    return {"reason": "pinned"}
+                raise ValueError("grammar is pinned, use grammar resume in the CLI")
+            rows = conn.execute(
+                "SELECT seq,body FROM messages WHERE dialect='symbolic' AND seq<=? ORDER BY seq DESC LIMIT ?",
+                (through_seq if through_seq is not None else 2**63 - 1, WINDOW),
+            ).fetchall()
+        boundary = rows[0][0] if rows else 0
+        if not preview and last_seq > boundary:
+            return {"reason": "superseded"}
+        samples = [lang.parse(row[1]) for row in reversed(rows)]
+        winner, report = lang.evolve(samples, active, blocked=blocked)
+        report.update(blocked=len(blocked), metric="lexical_proxy", through_seq=boundary,
+                      rules=len(winner.rules), preview=preview)
+        if preview:
+            return dict(report, proposal=winner.describe())
+
+        with store._write_tx() as conn:
+            current, vetoes, pinned, latest = evolving_state(conn)
+            if latest > boundary:
+                return {"reason": "superseded"}
+            if pinned or current.version != active.version or vetoes != blocked:
+                continue
+            if winner.version != active.version:
+                _activate(conn, winner, boundary)
+            _set(conn, LAST, lang.dump(report))
+            return report
+    return {"reason": "concurrent_change"}
+
+
+def observe(conn) -> bool:
+    """Count in the send transaction. Train on the committed prefix afterwards."""
     count = int(_get(conn, COUNT, "0")) + 1
     _set(conn, COUNT, str(count))
     if count == 1:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_symbolic_seq ON messages(seq) WHERE dialect='symbolic'")
-    if count % INTERVAL == 0 and _get(conn, PIN, "0") != "1":
-        _evolve(conn)
+    return count % INTERVAL == 0 and _get(conn, PIN, "0") != "1"
 
 
 def command(store, action: str, *, body: str | None = None, version: str | None = None,
             rule: int | None = None, agent: str | None = None, result: str | None = None) -> dict:
     store.ensure_initialized()
-    if action in ("pin", "resume", "evolve", "feedback"):
+    if action in ("evolve", "preview"):
+        return evolve(store, preview=action == "preview")
+    if action in ("pin", "resume", "feedback"):
         with store._write_tx() as conn:
             if action == "feedback":
                 return _feedback(conn, version, rule, agent, result)
-            if action == "evolve":
-                return _evolve(conn)
             if action == "pin":
                 if not version:
                     raise ValueError("pin needs --version ID or --version base")
@@ -146,8 +166,6 @@ def command(store, action: str, *, body: str | None = None, version: str | None 
 
     with store._read_conn() as conn:
         conn.execute("BEGIN")
-        if action == "preview":
-            return _evolve(conn, preview=True)
         if action == "show":
             return load(conn, version).describe()
         if action == "history":
@@ -161,6 +179,8 @@ def command(store, action: str, *, body: str | None = None, version: str | None 
                     "observations": int(_get(conn, COUNT, "0")),
                     "last": json.loads(_get(conn, LAST, "null")),
                     "versions": sorted(versions, key=lambda x: (x["first_seq"], x["version"]))}
+        if action == "decode-page":
+            return {"body": lang.dump(bus_pages.decode(body, lambda v: load(conn, v)))}
         if action in ("encode", "decode"):
             tree = decode(conn, body)
             if action == "decode":
@@ -169,10 +189,13 @@ def command(store, action: str, *, body: str | None = None, version: str | None 
         raise ValueError("unknown grammar action")
 
 
-def render(store, messages: list[dict[str, Any]]) -> str:
-    """Preserve every envelope field. Only symbolic bodies use adaptive encoding."""
+def render(store, messages: list[dict[str, Any]], *, adaptive: bool = False,
+           known_version: str | None = None) -> str:
+    """Keep the original symbolic array contract unless the caller opts into adaptive pages."""
     with store._read_conn() as conn:
         grammar = load(conn)
+    if adaptive:
+        return bus_pages.encode(messages, grammar, known_version)
     out = []
     for msg in messages:
         if msg["dialect"] == "symbolic":

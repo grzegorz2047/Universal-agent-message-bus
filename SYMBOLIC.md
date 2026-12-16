@@ -74,7 +74,11 @@ The first generation in the demo learns this dictionary.
 ```
 
 A rule retains the operators and replaces each scalar with a typed slot. The tags
-are `n` for numbers, `s` for strings, `b` for booleans and `z` for null. A decoder
+are `n` for numbers, `s` for strings, `b` for booleans and `z` for null.
+A `t` slot carries an entire uncoded term. It must pass the same validation
+as a standalone term. The learner can replace one direct child with `t` when
+the training set shows at least two shapes for it and a structured sibling
+stays fixed. Upgrade all readers before using these new templates. A decoder
 fills these slots left to right, depth first. Here the leading zero selects the
 first production.
 
@@ -109,7 +113,8 @@ no authentication.
    and subtrees. Each structure needs support in at least four distinct messages.
 3. The learner ranks repeated structures, tries at most 24 candidates and greedily
    retains up to 12 productions. A trial must reduce total cost after counting the
-   dictionary once and every version prefix. Literal argument values stay out of
+   dictionary once and every version prefix. A reverse pass then drops any rule
+   whose removal keeps or reduces training cost. Literal argument values stay out of
    the dictionary. Keep private data out of operator names.
 4. On the newest quarter it compares the candidate dictionary, active grammar
    and uncompressed base. The current grammar wins ties. A candidate that helps
@@ -117,7 +122,12 @@ no authentication.
    encoding offers no estimated saving.
 5. The selected codec must reconstruct every canonical term in the window exactly
    before activation. Canonicalization removes JSON formatting differences.
-   Grammar publication and the triggering send share one SQLite transaction.
+   The send commits the observation count and message together. Learning runs
+   after commit on the prefix ending at that message. A short write transaction
+   rechecks the active dictionary, latest evaluation, pin and vetoes before
+   publication. The send may wait for learning, while other writers can proceed.
+   If an evaluation fails, the message remains available. Use `grammar evolve`
+   to retry the evaluation.
 6. Each agent can mark a production `ok` or `fail`. A failure excludes the
    structure across versions until that same agent clears its vote with `ok`.
    Clearing a veto makes the rule eligible for the next cost comparison.
@@ -180,7 +190,42 @@ meaning before acting. Feedback uses the server's configured agent identity.
 In a trusted local group, use `preview` for read-only inspection and `evolve` to
 apply a comparison. Pin and resume are CLI-only controls. By default an MCP
 symbolic read leaves the existing v2 cursor unchanged. Pages are oldest first.
-Use `since` with the last sequence returned to get the next page. In symbolic
-format explicit cursor updates apply to the unfiltered inbox only. History,
-explicit offsets, topic, trace, act and reply filters are views and leave the
-global cursor untouched.
+Use `since` with the last sequence returned to get the next page. Explicit updates advance the selected inbox or feed independently. History,
+explicit offsets, topic, trace, act and reply filters leave both cursors untouched.
+
+## Adaptive pages
+
+Both `read` and `wait` accept `--format symbolic` for the established array of
+messages and `--format adaptive` to minimize the estimated cost of a **whole
+response**. The default CLI preview leaves both cursors alone. In MCP use
+`bus_read` or `bus_wait` with `format: "adaptive"`. When a wait wakes on a
+message, it uses the same encoder as read. Timeout and lease notifications
+retain their existing forms.
+
+```sh
+python -I bin/bus.py read --dir .agent-bus --agent b --to-me-only --limit 20 --format adaptive
+python -I bin/bus.py wait --dir .agent-bus --agent b --to-me-only --timeout 5 --format adaptive
+python -I bin/bus.py read --dir .agent-bus --agent b --to-me-only --format adaptive | python -I bin/bus.py grammar decode-page --dir .agent-bus
+python -I examples/pages.py
+```
+
+The response is a JSON array or a versioned object. The candidates are the
+original compact array, a page without productions, a page with productions
+and, for a known dictionary, an array with framed bodies. The lowest estimated
+cost wins. An empty inbox returns `[]`. Every candidate keeps all envelope fields.
+
+A page has `page: 1`, a `common` object with shared metadata, a `fields` array of
+other keys and a `rows` array. Zip each row with the fields and merge with
+the common values. Symbolic bodies appear as trees or as `{"f":[...]}` with a
+packed tree. One `grammar` ID covers the page. A cold response includes the
+ordered `rules` when needed. Supply `--known-version ID` (MCP `known_version`)
+only when you hold that dictionary. A different ID causes a cold response.
+The decoder checks the dictionary ID and slot types. The bus never infers
+cache contents from reading a message.
+
+Use `grammar decode-page` or MCP `bus_grammar` with action `decode-page` and the
+response string as `body` to recover ordinary messages. Python clients can
+call `bus_pages.decode(text, lookup)`, where `lookup(version)` returns a
+`Grammar`. Cached arrays may contain versioned frames. Cold responses are
+self-contained. For a reproducible cost comparison run `examples/pages.py
+--samples` and tokenize each decoded string independently.

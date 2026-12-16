@@ -70,7 +70,7 @@ def _visit(tree: Any, *, coded: bool = False, template: bool = False) -> None:
             raise ValueError("symbolic tree too large or deeply nested")
         if not isinstance(node, list):
             tag = _type(node)
-            if template and (tag != "s" or node not in ("n", "s", "b", "z")):
+            if template and (tag != "s" or node not in ("n", "s", "b", "z", "t")):
                 raise ValueError("invalid hole in grammar")
             return
         if not node:
@@ -114,21 +114,35 @@ def _shape(node: Any) -> Any:
     return _type(node)
 
 
-def _values(tree: list):
-    for child in tree[1:]:
-        if isinstance(child, list):
-            yield from _values(child)
-        else:
-            yield child
+def _bind(template: Any, value: Any, args: list) -> bool:
+    """Bind one bounded production. A t slot transports a whole uncoded term."""
+    if isinstance(template, list):
+        if not isinstance(value, list) or len(value) != len(template) or value[0] != template[0]:
+            return False
+        for i in range(1, len(template)):
+            if not _bind(template[i], value[i], args):
+                return False
+        return True
+    if ("t" if isinstance(value, list) else _type(value)) != template:
+        return False
+    args.append(value)
+    return True
 
 
 def _patterns(node: list):
-    # A production learned inside one operator can later be used under another.
-    if any(isinstance(x, list) for x in node[1:]):
-        yield dump(_shape(node))
-    for child in node[1:]:
-        if isinstance(child, list):
-            yield from _patterns(child)
+    # Generalize one direct child only when another structured sibling is fixed.
+    # Record its shape, never its values, to distinguish variation from repetition.
+    nested = [i for i in range(1, len(node)) if isinstance(node[i], list)]
+    if nested:
+        shape = _shape(node)
+        yield dump(shape), None
+        if len(nested) > 1:
+            for i in nested:
+                generalized = shape.copy()
+                generalized[i] = "t"
+                yield dump(generalized), dump(shape[i])
+        for i in nested:
+            yield from _patterns(node[i])
 
 
 def _expand(template: list, args: list) -> list:
@@ -141,6 +155,9 @@ def _expand(template: list, args: list) -> list:
             value = next(values)
         except StopIteration as exc:
             raise ValueError("missing grammar argument") from exc
+        if part == "t":
+            _visit(value)
+            return value
         if _type(value) != part:
             raise ValueError(f"wrong argument type, expected {part}")
         return value
@@ -160,8 +177,12 @@ class Grammar:
         for rule in rules:
             _visit(rule, template=True)
         self.rules = rules
-        self.codes = {dump(rule): i for i, rule in enumerate(rules)}
-        if len(self.codes) != len(rules):
+        # Index once. No subtree serialization during matching. With bounded
+        # rule count and rule size, encoding visits O(nodes) positions.
+        self.by_head = {}
+        for i, rule in enumerate(rules):
+            self.by_head.setdefault((rule[0], len(rule)), []).append((i, rule))
+        if len({dump(rule) for rule in rules}) != len(rules):
             raise ValueError("duplicate grammar rule")
         digest = hashlib.sha256(("symbolic/1\n" + dump(rules)).encode()).hexdigest()
         self.version = digest[:16] if rules else "base"
@@ -169,21 +190,25 @@ class Grammar:
     def describe(self) -> dict:
         return {"version": self.version, "rules": self.rules}
 
+    def pack(self, tree: list) -> list:
+        """Apply the rules. The caller prices a single frame or a complete page."""
+        def pack(node: Any) -> Any:
+            if not isinstance(node, list):
+                return node
+            for code, template in self.by_head.get((node[0], len(node)), ()):
+                args = []
+                if _bind(template, node, args):
+                    return [code, *args]
+            return [node[0], *(pack(x) for x in node[1:])]
+
+        return pack(tree)
+
     def encode(self, tree: list, cost: Callable = estimate) -> str:
         """Choose the canonical form when a short frame would cost more."""
         raw = dump(tree)
         if not self.rules:
             return raw
-
-        def pack(node: Any) -> Any:
-            if not isinstance(node, list):
-                return node
-            code = self.codes.get(dump(_shape(node)))
-            if code is not None:
-                return [code, *_values(node)]
-            return [node[0], *(pack(x) for x in node[1:])]
-
-        packed = pack(tree)
+        packed = self.pack(tree)
         if packed == tree:
             return raw
         frame = f"@{self.version} {dump(packed)}"
@@ -226,9 +251,16 @@ def evolve(samples: list[list], active: Grammar, cost: Callable = estimate,
     split = len(samples) - len(samples) // 4
     train, check = samples[:split], samples[split:]
     counts: Counter = Counter()
+    variants = {}
     for tree in train:
-        counts.update(set(_patterns(tree)))  # one vote per message per production
-    candidates = [s for s, n in counts.items() if n >= MIN_SUPPORT and s not in blocked]
+        seen = set()
+        for pattern, variant in _patterns(tree):
+            seen.add(pattern)
+            if variant is not None:
+                variants.setdefault(pattern, set()).add(variant)
+        counts.update(seen)  # one vote per message per production
+    candidates = [s for s, n in counts.items() if n >= MIN_SUPPORT and s not in blocked
+                  and (s not in variants or len(variants[s]) >= 2)]
     candidates.sort(key=lambda s: (-counts[s] * cost(s), s))
 
     def score(grammar: Grammar, rows: list) -> int:
@@ -248,6 +280,16 @@ def evolve(samples: list[list], active: Grammar, cost: Callable = estimate,
         if len(child.rules) == MAX_RULES:
             break
 
+    # Later additions can make an earlier rule redundant. Eliminate those
+    # rules on training data only, before looking at the validation suffix.
+    pruned = 0
+    for i in reversed(range(len(child.rules))):
+        trial = Grammar(child.rules[:i] + child.rules[i + 1:])
+        trial_score = score(trial, train)
+        if trial_score <= best:
+            child, best = trial, trial_score
+            pruned += 1
+
     baseline, old, new = (score(g, check) for g in (base, active, child))
     winner = min(((old, active), (baseline, base), (new, child)), key=lambda pair: pair[0])[1]
     # Refuse even a cheap dictionary if it changes any sample, including leaf types.
@@ -255,6 +297,6 @@ def evolve(samples: list[list], active: Grammar, cost: Callable = estimate,
         if dump(winner.decode(winner.encode(tree, cost))) != dump(tree):
             raise ValueError("grammar round-trip failed")
     return winner, dict(report, version=winner.version, training=len(train), validation=len(check),
-                        candidates=len(candidates), baseline_cost=baseline, previous_cost=old,
+                        candidates=len(candidates), pruned=pruned, baseline_cost=baseline, previous_cost=old,
                         candidate_cost=new, selected_cost=min(baseline, old, new),
                         round_trips=len(samples), reason="changed" if winner.version != active.version else "stable")

@@ -153,3 +153,42 @@ python bin/bus.py wait --agent <self> --to-me-only --on-lease-free build-box --t
 # 7. Full-text search across thousands of historical messages
 python bin/bus.py search "deadlock OR eviction" --limit 10
 ```
+
+## Resuming work after a restart
+
+Check `status --agent NAME --format json` or `bus_status` before reading. Each
+`pending_replies` entry identifies an open question, even after the inbox was
+read. Retrieve its original message with a history or trace query. The read
+filter `--needs-reply-only` matches the original flag, including closed requests.
+
+An `ans`, `rev`, `ana`, `prop` or `esc` closes the responder's obligation when
+`in_reply_to` points to the request and its author receives the response.
+`esc` records escalation in history. An `ack`, `stat`, `fyi` or `req` leaves the
+request open. A response can also open its own question. Each named recipient
+answers independently. For a broadcast the first qualifying response from
+another agent closes the request for everyone. The original author can
+withdraw a request with `bus.py cancel --agent NAME --seq N` or
+`bus_cancel` using only `seq`. The MCP server uses its configured `--agent`
+or `BUS_FROM` for cancellation and rejects caller-supplied identity overrides.
+Agent names are cooperative identities within the trusted local bus.
+
+On first use an older v2 database seeds the inbox and feed from its previous
+cursor. Restart existing client processes after upgrading. The inbox cursor
+`inbox_seq` tracks `--to-me-only` reads. The feed cursor `last_seq` tracks general
+reads. Updating a cursor with a limit consumes the oldest matching messages
+first. Previews with explicit filters and history reads preserve both cursors.
+The `adaptive` format uses the same lossless [page codec](SYMBOLIC.md#adaptive-pages)
+for read and wait. A timeout ends the wait and releases its presence indicator.
+
+## Listening policy
+
+For an active handoff use a bounded `wait` in the host process. Check new
+messages or changes in pending requests locally before invoking a model.
+A timeout or an unchanged open request alone should not trigger another model
+turn. An inbox read with an updated cursor acknowledges receipt only.
+
+For persistent background listening or scheduled checks, agree on the mode
+with the user. For a schedule establish the interval and a stopping condition
+such as an end time or a maximum number of empty checks. Without such a
+request, check the bus during the task and leave it available for manual use.
+The CLI and MCP tools do not install a scheduler.
