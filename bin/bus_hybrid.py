@@ -151,12 +151,12 @@ def render(store, messages):
     ]})
 
 
-def sections(store, items):
-    """Resolve all selectors or fail the batch. Never move a cursor or follow arbitrary links."""
-    if not isinstance(items, list) or not items:
+def sections(store, items, *, per_selector=False):
+    """Batch by source and deduplicate by section ID, never by body text."""
+    if not isinstance(items, list) or not items or not isinstance(per_selector, bool):
         raise ValueError("expected one or more selectors, e.g. 7:s2,s3 9:*")
-    out = []
-    for item in items:
+    groups = defaultdict(list)
+    for position, item in enumerate(items, 1):
         if not isinstance(item, str) or not re.fullmatch(
                 r"[1-9][0-9]{0,18}:(?:\*|s[1-9][0-9]*(?:,s[1-9][0-9]*)*|\?\S[^\n\r]*)", item):
             raise ValueError("invalid selector, expected SEQ:s1,s2, SEQ:?text or SEQ:*")
@@ -164,19 +164,46 @@ def sections(store, items):
         seq = int(number)
         if seq > 2**63 - 1:
             raise ValueError("invalid seq")
+        groups[seq].append((position, selected))
+
+    out = []
+    legacy = {}
+    for seq, selectors in groups.items():
         body = store.source(seq)
-        if selected == "*":
-            out.append({"seq": seq, "partial": False, "body": body})
-            continue
-        parts = index(scan(body))
-        if selected.startswith("?"):
-            term = selected[1:].casefold()
-            ids = {k for k, v in parts.items() if term in v.casefold()}
-        else:
-            requested = selected.split(",")
-            ids = set(requested)
-            if len(ids) != len(requested) or ids - parts.keys():
-                raise ValueError(f"duplicate or unknown section in {item}")
-        out.append({"seq": seq, "partial": len(ids) != len(parts),
-                    "sections": {key: value for key, value in parts.items() if key in ids}})
+        parts = index(scan(body)) if any(s != "*" for _, s in selectors) else {}
+        matches = {}
+        union = set()
+        whole = False
+
+        def result(full, ids):
+            if full:
+                return {"seq": seq, "partial": False, "body": body}
+            return {"seq": seq, "partial": len(ids) != len(parts),
+                    "sections": {key: value for key, value in parts.items() if key in ids}}
+
+        for position, selected in selectors:
+            if selected == "*":
+                whole = True
+                ids = set()
+            elif selected.startswith("?"):
+                term = selected[1:].casefold()
+                ids = {k for k, v in parts.items() if term in v.casefold()}
+            else:
+                requested = selected.split(",")
+                ids = set(requested)
+                if ids - parts.keys() or (per_selector and len(ids) != len(requested)):
+                    raise ValueError(f"duplicate or unknown section in {seq}:{selected}")
+            if per_selector:
+                legacy[position] = result(selected == "*", ids)
+            else:
+                union.update(ids)
+                if len(selectors) > 1:
+                    matches[str(position)] = "*" if selected == "*" else [k for k in parts if k in ids]
+        if not per_selector:
+            row = result(whole, union)
+            if matches:
+                row["matches"] = matches
+            out.append(row)
+    if per_selector:
+        out = [legacy[n] for n in range(1, len(items) + 1)]
     return dump({"hybrid": 1, "messages": out})

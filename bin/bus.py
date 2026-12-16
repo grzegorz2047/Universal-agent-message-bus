@@ -181,7 +181,7 @@ def cmd_cancel(args: argparse.Namespace) -> int:
 def cmd_sections(args: argparse.Namespace) -> int:
     store = store_mod.BusStore(common.resolve_bus_dir(args.bus_dir))
     try:
-        print(hybrid.sections(store, args.items))
+        print(hybrid.sections(store, args.items, per_selector=args.per_selector))
     except ValueError as exc:
         print(f"bus sections: {exc}", file=sys.stderr)
         return 2
@@ -539,6 +539,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("sections", help="Fetch exact text without advancing a cursor")
     sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("--per-selector", action="store_true", help="Return one row per selector, including repeats")
     sp.add_argument("items", metavar="SEQ:s1,s2|SEQ:?text|SEQ:*", nargs="+")
     sp.set_defaults(func=cmd_sections)
 
