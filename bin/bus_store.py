@@ -430,7 +430,8 @@ class BusStore:
         label: str = "",
         increment_ref: bool = False,
     ) -> dict[str, Any]:
-        raw_bytes = content.encode("utf-8")
+        normalized = content.replace("\r\n", "\n")
+        raw_bytes = normalized.encode("utf-8")
         digest = hashlib.sha256(raw_bytes).hexdigest()
         existing = conn.execute("SELECT * FROM blobs WHERE sha256 = ?", (digest,)).fetchone()
         if existing:
@@ -464,7 +465,7 @@ class BusStore:
             INSERT INTO blobs(blob_id, sha256, kind, label, byte_size, content, created_by, created_at, ref_count)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (blob_id, digest, kind, label, len(raw_bytes), content, created_by, ts, 1 if increment_ref else 0),
+            (blob_id, digest, kind, label, len(raw_bytes), normalized, created_by, ts, 1 if increment_ref else 0),
         )
         return {
             "blob_id": blob_id,

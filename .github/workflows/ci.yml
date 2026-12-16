@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "v2/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.9", "3.11", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Verify zero-dependency syntax compilation
+        shell: bash
+        run: |
+          python -I -m py_compile bin/*.py tests/*.py
+
+      - name: Run v1 and v2 unit test suites
+        run: python -I -m unittest discover -s tests -v
+
+      - name: Smoke-test v2 CLI and MCP stdio server
+        shell: bash
+        run: |
+          TMP_DIR="$(python -c 'import tempfile; print(tempfile.mkdtemp(prefix="agent-bus-ci-").replace("\\", "/"))')"
+          python -I bin/bus.py init --dir "$TMP_DIR" --agents claude,codex --mirror-md
+          python -I bin/bus.py lease acquire --dir "$TMP_DIR" -r ci-slot --owner claude --purpose smoke --ttl 60
+          python -I bin/bus.py state set --dir "$TMP_DIR" -k ci-status --owner claude --expected-version 0 -v '{"ok":true}'
+          python -I bin/bus.py send --dir "$TMP_DIR" --from claude --to codex --act req --topic ci-smoke --needs-reply true --verified --confidence 1.0 --body "CI smoke check" --format sexp
+          python -I bin/bus.py status --dir "$TMP_DIR" --agent codex --format sexp
+          python -I bin/bus.py read --dir "$TMP_DIR" --agent codex --to-me-only --update-cursor --format sexp
+          python -I bin/bus.py search --dir "$TMP_DIR" "smoke" --format compact
+          python -I bin/bus.py lease release --dir "$TMP_DIR" -r ci-slot --owner claude
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bus_status","arguments":{"format":"sexp"}}}\n' \
+            | python -I bin/bus-mcp.py --dir "$TMP_DIR" --agent codex
+          rm -rf "$TMP_DIR"
+
+  shell-wrappers:
+    name: POSIX Shell Wrapper Lint & Smoke (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Check bash syntax of bin/*.sh
+        run: |
+          for f in bin/*.sh; do
+            bash -n "$f"
+          done
+
+      - name: Smoke-test bus-post.sh wrapper
+        run: |
+          TMP_DIR="$(mktemp -d)"
+          python3 bin/bus-init.py --dir "$TMP_DIR" --agents claude,codex
+          AGENT_BUS_DIR="$TMP_DIR" BUS_FROM=claude BUS_TO=codex \
+            bash bin/bus-post.sh status - false ci-shell-smoke <<< "Shell wrapper smoke test"
+          python3 bin/bus-read.py --dir "$TMP_DIR" --agent codex --to-me-only --summary
+          rm -rf "$TMP_DIR"

@@ -322,7 +322,8 @@ def cmd_blob(args: argparse.Namespace) -> int:
             print(f"bus blob: not found: {args.blob_id}", file=sys.stderr)
             return 1
         if args.raw:
-            sys.stdout.write(blob["content"])
+            sys.stdout.buffer.write(blob["content"].encode("utf-8"))
+            sys.stdout.buffer.flush()
         else:
             print(json.dumps(blob, indent=2, ensure_ascii=False))
         return 0
@@ -543,6 +544,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))

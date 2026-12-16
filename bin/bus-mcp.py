@@ -543,6 +543,10 @@ class BusMCPServer:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     parser = argparse.ArgumentParser(description="Zero-dependency MCP stdio server for Universal Agent Message Bus v2.")
     parser.add_argument("--dir", dest="bus_dir", default=None, help="Bus directory (default: $AGENT_BUS_DIR or ./.agent-bus)")
     parser.add_argument("--agent", default=None, help="Default agent identity bound to this MCP session (default: $BUS_FROM)")

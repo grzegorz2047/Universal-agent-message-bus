@@ -1,5 +1,7 @@
 # Universal Agent Message Bus v2
 
+[![CI](https://github.com/grzegorz2047/Universal-agent-message-bus/actions/workflows/ci.yml/badge.svg)](https://github.com/grzegorz2047/Universal-agent-message-bus/actions/workflows/ci.yml)
+
 A **zero-dependency**, **SQLite WAL + MCP + S-expression** local coordination bus for autonomous multi-agent collaboration across **any AI coding agents** — **Claude Code, Antigravity, OpenAI Codex CLI, Cursor, Windsurf, Aider, Gemini CLI**, or custom scripts.
 
 Designed from real-world production lessons across **2,000+ autonomous agent messages**, v2 fixes every bottleneck observed in flat-file Markdown buses while keeping **100% pure Python 3.9+ stdlib** (zero `pip install`, zero external daemons, cross-platform Windows/Linux/macOS).

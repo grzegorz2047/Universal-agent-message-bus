@@ -421,6 +421,187 @@ class TestUniversalAgentBusV2(unittest.TestCase):
         self.assertEqual(len(got), 1)
         self.assertEqual(got[0]["topic"], "phase:3 #check")
 
+    def test_mirror_md_dual_write_and_redaction_integration(self) -> None:
+        r = run_bus(["init", "--dir", str(self.bus_dir), "--agents", "agent-a,agent-b", "--mirror-md"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cfg = self.bus_dir / ".redactions.json"
+        cfg.write_text((REPO_ROOT / "examples" / "redactions.example.json").read_text(encoding="utf-8"), encoding="utf-8")
+
+        blob_src = Path(self._tmp.name) / "payload.txt"
+        blob_src.write_text("Config key sk-9876543210ABCDEFGHIJKL on SECRET-PROJECT-CODENAME\n", encoding="utf-8")
+
+        sent = run_bus(
+            [
+                "send", "--dir", str(self.bus_dir),
+                "--from", "agent-a", "--to", "agent-b",
+                "--act", "fyi", "--topic", "secret-project-codename-update",
+                "--assumption", "User path C:\\Users\\alice\\repo is clean",
+                "--unknown", "Whether sk-1234567890ABCDEFGHIJKL rotated",
+                "--blob-file", str(blob_src),
+                "--redact",
+                "--body", "Deploy check for SECRET-PROJECT-CODENAME with sk-1234567890ABCDEFGHIJKL",
+                "--format", "json",
+            ]
+        )
+        self.assertEqual(sent.returncode, 0, sent.stderr)
+        msg = json.loads(sent.stdout)
+
+        # Verify SQLite record AND mirrored Markdown file AND stored blob are all redacted
+        self.assertNotIn("sk-1234567890ABCDEFGHIJKL", msg["body"])
+        self.assertNotIn("secret-project-codename", msg["topic"])
+        self.assertIn("[REDACTED_API_KEY]", msg["body"])
+        self.assertIn("C:\\Users\\<USER>\\repo", msg["assumptions"][0])
+        self.assertIn("[REDACTED_API_KEY]", msg["unknowns"][0])
+
+        mirrored = self.bus_dir / "messages" / "0001-agent-a.md"
+        self.assertTrue(mirrored.is_file())
+        md_text = mirrored.read_text(encoding="utf-8")
+        self.assertNotIn("sk-1234567890ABCDEFGHIJKL", md_text)
+        self.assertIn("Project A", md_text)
+
+        blob = json.loads(run_bus(["blob", "get", "--dir", str(self.bus_dir), "--id", msg["blob_refs"][0]]).stdout)
+        self.assertNotIn("sk-9876543210ABCDEFGHIJKL", blob["content"])
+        self.assertIn("[REDACTED_API_KEY]", blob["content"])
+
+    def test_wait_wakes_on_peer_message_timeout_and_dead_parent_pid(self) -> None:
+        run_bus(["init", "--dir", str(self.bus_dir), "--agents", "agent-a,agent-b"])
+
+        # Timeout returns 124
+        t_out = run_bus(["wait", "--dir", str(self.bus_dir), "--agent", "agent-a", "--timeout", "0.15", "--min-interval", "0.05"])
+        self.assertEqual(t_out.returncode, 124)
+
+        # Dead parent PID exits cleanly with 0 without waiting full timeout
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait(timeout=10)
+        t0 = time.monotonic()
+        p_exit = run_bus(["wait", "--dir", str(self.bus_dir), "--agent", "agent-a", "--parent-pid", str(dead.pid), "--timeout", "10"])
+        self.assertEqual(p_exit.returncode, 0)
+        self.assertLess(time.monotonic() - t0, 5.0)
+
+        # Wakes quickly when peer posts (ignoring self message)
+        def post_later() -> None:
+            time.sleep(0.15)
+            run_bus(["send", "--dir", str(self.bus_dir), "--from", "agent-a", "--to", "agent-b", "--act", "fyi", "--topic", "self", "--body", "ignore self"])
+            time.sleep(0.1)
+            run_bus(["send", "--dir", str(self.bus_dir), "--from", "agent-b", "--to", "agent-a", "--act", "ans", "--topic", "wake-v2", "--body", "wake now"])
+
+        t = threading.Thread(target=post_later)
+        t.start()
+        try:
+            w = run_bus(["wait", "--dir", str(self.bus_dir), "--agent", "agent-a", "--to-me-only", "--update-cursor", "--timeout", "5", "--format", "sexp"])
+        finally:
+            t.join()
+        self.assertEqual(w.returncode, 0, w.stderr)
+        self.assertIn("(ans#2 agent-b>agent-a", w.stdout)
+        self.assertIn("wake now", w.stdout)
+
+    def test_lease_ttl_expiry_idempotent_renew_and_release_guard(self) -> None:
+        run_bus(["init", "--dir", str(self.bus_dir)])
+
+        # Acquire with 1s TTL (minimum clamped to 1s)
+        r1 = run_bus(["lease", "acquire", "--dir", str(self.bus_dir), "-r", "deploy-rig", "--owner", "agent-a", "--ttl", "1"])
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+
+        # Same owner can renew idempotently and extend TTL
+        r_ren = run_bus(["lease", "renew", "--dir", str(self.bus_dir), "-r", "deploy-rig", "--owner", "agent-a", "--purpose", "extended", "--ttl", "2"])
+        self.assertEqual(r_ren.returncode, 0, r_ren.stderr)
+        self.assertEqual(json.loads(r_ren.stdout)["purpose"], "extended")
+
+        # Non-owner cannot release without --force
+        bad_rel = run_bus(["lease", "release", "--dir", str(self.bus_dir), "-r", "deploy-rig", "--owner", "agent-b"])
+        self.assertEqual(bad_rel.returncode, 3)
+
+        # Wait for 1s TTL lease to expire naturally
+        run_bus(["lease", "acquire", "--dir", str(self.bus_dir), "-r", "short-slot", "--owner", "agent-a", "--ttl", "1"])
+        time.sleep(1.15)
+        takeover = run_bus(["lease", "acquire", "--dir", str(self.bus_dir), "-r", "short-slot", "--owner", "agent-b", "--ttl", "60"])
+        self.assertEqual(takeover.returncode, 0, takeover.stderr)
+        self.assertEqual(json.loads(takeover.stdout)["owner"], "agent-b")
+
+    def test_blackboard_ttl_prefix_list_delete_and_blob_cli(self) -> None:
+        run_bus(["init", "--dir", str(self.bus_dir)])
+
+        run_bus(["state", "set", "--dir", str(self.bus_dir), "-k", "task:a", "--owner", "agent-a", "-v", '{"done":false}'])
+        run_bus(["state", "set", "--dir", str(self.bus_dir), "-k", "task:b", "--owner", "agent-a", "-v", '{"done":true}'])
+        run_bus(["state", "set", "--dir", str(self.bus_dir), "-k", "ephemeral:1", "--owner", "agent-a", "-v", '"temp"', "--ttl", "0.2"])
+
+        time.sleep(0.3)
+        tasks = json.loads(run_bus(["state", "list", "--dir", str(self.bus_dir), "--prefix", "task:"]).stdout)
+        self.assertEqual([t["key"] for t in tasks], ["task:a", "task:b"])
+        self.assertEqual(json.loads(run_bus(["state", "get", "--dir", str(self.bus_dir), "-k", "ephemeral:1"]).stdout), None)
+
+        deleted = json.loads(run_bus(["state", "delete", "--dir", str(self.bus_dir), "-k", "task:a"]).stdout)
+        self.assertTrue(deleted["deleted"])
+
+        # Blob CLI put/get --raw/list + dedup
+        b1 = json.loads(run_bus(["blob", "put", "--dir", str(self.bus_dir), "--owner", "agent-a", "--kind", "diff", "--label", "patch-1"], stdin="--- a\n+++ b\n").stdout)
+        b2 = json.loads(run_bus(["blob", "put", "--dir", str(self.bus_dir), "--owner", "agent-b", "--kind", "diff", "--label", "patch-dup"], stdin="--- a\n+++ b\n").stdout)
+        self.assertEqual(b1["blob_id"], b2["blob_id"])
+        self.assertTrue(b2["deduplicated"])
+        raw = run_bus(["blob", "get", "--dir", str(self.bus_dir), "--id", b1["ref"], "--raw"])
+        self.assertEqual(raw.stdout, "--- a\n+++ b\n")
+        listed = json.loads(run_bus(["blob", "list", "--dir", str(self.bus_dir)]).stdout)
+        self.assertEqual(len(listed), 1)
+
+    def test_mcp_error_paths_guardrails_and_jsonrpc_errors(self) -> None:
+        run_bus(["init", "--dir", str(self.bus_dir), "--max-turns", "1"])
+
+        lines = [
+            "not valid json",
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "no/such/method"}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "bus://nope"}}),
+            json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "bus_lease", "arguments": {"action": "acquire", "resource": "gpu", "owner": "claude", "ttl_s": 60}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "bus_lease", "arguments": {"action": "acquire", "resource": "gpu", "owner": "codex", "ttl_s": 60}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "bus_send", "arguments": {"act": "req", "topic": "cap-test", "body": "turn 1"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "bus_send", "arguments": {"act": "ans", "topic": "cap-test", "body": "turn 2 without refs"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "bus_state", "arguments": {"action": "set", "key": "k1", "value": 1, "expected_version": 5}}}),
+        ]
+        proc = subprocess.run(
+            [sys.executable, "-I", str(BIN_DIR / "bus-mcp.py"), "--dir", str(self.bus_dir), "--agent", "claude"],
+            input="\n".join(lines) + "\n",
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        resps = [json.loads(l) for l in proc.stdout.splitlines() if l.strip()]
+        self.assertEqual(resps[0]["error"]["code"], -32700)
+        by_id = {r["id"]: r for r in resps[1:]}
+        self.assertEqual(by_id[1]["result"], {})
+        self.assertEqual(by_id[2]["error"]["code"], -32601)
+        self.assertEqual(by_id[3]["error"]["code"], -32602)
+        self.assertFalse(by_id[4]["result"]["isError"])
+        self.assertTrue(by_id[5]["result"]["isError"])
+        self.assertIn("lease_conflict", by_id[5]["result"]["content"][0]["text"])
+        self.assertFalse(by_id[6]["result"]["isError"])
+        self.assertTrue(by_id[7]["result"]["isError"])
+        self.assertIn("turn_cap_exceeded", by_id[7]["result"]["content"][0]["text"])
+        self.assertTrue(by_id[8]["result"]["isError"])
+        self.assertIn("version_conflict", by_id[8]["result"]["content"][0]["text"])
+
+    def test_all_output_formats_and_sexp_quoting_edge_cases(self) -> None:
+        run_bus(["init", "--dir", str(self.bus_dir)])
+        run_bus(
+            [
+                "send", "--dir", str(self.bus_dir),
+                "--from", "agent-a", "--to", "agent-b",
+                "--act", "ana", "--topic", "edge-quotes",
+                "--body", 'Line 1 with "quotes" and \\backslash\nLine 2\tindented',
+            ]
+        )
+        for fmt in ("sexp", "compact", "md", "json"):
+            out = run_bus(["read", "--dir", str(self.bus_dir), "--all", "--include-self", "--format", fmt])
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertTrue(out.stdout.strip())
+            if fmt == "sexp":
+                self.assertIn('\\"quotes\\"', out.stdout)
+                self.assertIn("\\nLine 2\\tindented", out.stdout)
+            elif fmt == "json":
+                parsed = json.loads(out.stdout)
+                self.assertEqual(len(parsed), 1)
+                self.assertIn('"quotes"', parsed[0]["body"])
+
 
 if __name__ == "__main__":
     unittest.main()
