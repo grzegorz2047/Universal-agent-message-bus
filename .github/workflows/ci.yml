@@ -9,6 +9,7 @@ on:
   pull_request:
     branches:
       - main
+      - feat/v2-sqlite-mcp-sexp
   workflow_dispatch:
 
 concurrency:
@@ -24,6 +25,13 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.9", "3.11", "3.13"]
+        # The 26.04 hosted image has no setup-python build of Python 3.9.
+        exclude:
+          - os: ubuntu-latest
+            python-version: "3.9"
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.9"
 
     steps:
       - name: Checkout repository

@@ -389,6 +389,8 @@ class TestUniversalAgentBusV2(unittest.TestCase):
         exp = run_bus(["export-md", "--dir", str(self.bus_dir), "--out", str(exp_dir)])
         self.assertEqual(exp.returncode, 0, exp.stderr)
         self.assertEqual(len(list(exp_dir.glob("*.md"))), 3)
+        for path in exp_dir.glob("*.md"):
+            self.assertNotIn(b"\r\n", path.read_bytes())
 
     def test_v1_bugfixes_yaml_quoting_and_limit_cursor(self) -> None:
         v1_dir = Path(self._tmp.name) / "v1-compat"
