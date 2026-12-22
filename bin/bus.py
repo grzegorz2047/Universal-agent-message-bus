@@ -9,6 +9,8 @@ Subcommands:
     read       Read unread/filtered messages in sexp|compact|md|json with atomic cursor updates
     wait       Low-latency adaptive SQLite watcher (wakes on messages or resource lease release)
     knowledge  Record, inspect and verify evidence-backed claims
+    artifact   Set, list or check the version in force of a named file
+    finding    Record review findings and list the open ones
     sections   Retrieve exact sections or full source by message ID
     search     Fast FTS5 full-text search across historical messages
     lease      Acquire, renew, release, get, or list atomic TTL+PID-checked resource leases
@@ -37,6 +39,7 @@ import bus_common as common
 import bus_grammar as grammar
 import bus_hybrid as hybrid
 import bus_knowledge as ledger
+import bus_records as records
 import bus_store as store_mod
 
 
@@ -134,6 +137,13 @@ def cmd_send(args: argparse.Namespace) -> int:
             needs_reply=needs_reply,
             in_reply_to=args.in_reply_to,
             closes=[int(n) for n in args.closes.split(",")] if args.closes is not None else None,
+            artifacts=args.artifact,
+            findings=args.finding,
+            expect=args.expect,
+            fixed=_split_csv(args.fixed),
+            rejected=_split_csv(args.rejected),
+            accepted=_split_csv(args.accepted),
+            reopened=_split_csv(args.reopened),
             refs=_split_csv(args.refs),
             verdict=args.verdict,
             confidence=args.confidence,
@@ -163,6 +173,10 @@ def cmd_send(args: argparse.Namespace) -> int:
 
     if args.format == "seq":
         print(msg["seq"])
+        # stdout stays the bare number that scripts read.
+        carried = [f"{key} {','.join(msg[key])}" for key in records.FIELDS if msg.get(key)]
+        if carried:
+            print("records: " + "; ".join(carried), file=sys.stderr)
     elif args.format == "json":
         print(json.dumps(msg, indent=2, ensure_ascii=False))
     else:
@@ -193,6 +207,20 @@ def cmd_knowledge(args: argparse.Namespace) -> int:
         return 2
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
     return 0
+
+
+def cmd_record(args: argparse.Namespace) -> int:
+    """artifact and finding: the options given on the command line are the fields."""
+    store = store_mod.BusStore(common.resolve_bus_dir(args.bus_dir))
+    params = {name: getattr(args, name) for name in args.fields if getattr(args, name) is not None}
+    try:
+        run = store.artifact if args.command == "artifact" else store.finding
+        result = run(args.action, agent=args.agent or os.environ.get("BUS_FROM") or None, **params)
+    except ValueError as exc:
+        print(f"bus {args.command}: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+    return 1 if result.get("ok") is False else 0
 
 
 def cmd_sections(args: argparse.Namespace) -> int:
@@ -486,6 +514,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--topic", required=True)
     sp.add_argument("--in-reply-to", default=None)
     sp.add_argument("--closes", help="Exact comma-separated request numbers to resolve instead of inferring from parent")
+    sp.add_argument("--artifact", action="append", metavar="NAME@VERSION=PATH",
+                    help="Put this file version in force with the message (repeatable)")
+    sp.add_argument("--expect", action="append", metavar="NAME=REVISION",
+                    help="Revision of that artifact name you have seen, 0 for a new one. Needed to replace another agent's version")
+    sp.add_argument("--finding", action="append", metavar="'P0..P3 TEXT'",
+                    help="Record one review finding, its id is SEQ.N (repeatable)")
+    sp.add_argument("--fixed", help="Comma-separated finding ids that this message closes as fixed")
+    sp.add_argument("--rejected", help="Comma-separated finding ids that this message rejects, with the reason in the body")
+    sp.add_argument("--accepted", metavar="ID@REVISION,...",
+                    help="Closures that you, the reviewer, confirm, as listed by status and finding list --status unchecked")
+    sp.add_argument("--reopened", metavar="ID@REVISION,...",
+                    help="Closures that do not hold, with the reason in the body")
     sp.add_argument("--needs-reply", default="false")
     sp.add_argument("--refs", default="")
     sp.add_argument("--verdict", default=None, help="ACCEPT|REVISE|BLOCKED|GO|NO_GO|NONE")
@@ -570,6 +610,43 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--since", type=int, help="Exclusive knowledge revision")
     sp.add_argument("--explain", action="store_true", default=None, help="Include reasons behind rechecks in show")
     sp.set_defaults(func=cmd_knowledge)
+
+    sp = sub.add_parser("artifact", help="Which version of a named file is in force")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("action", choices=records.ARTIFACT_ACTIONS)
+    sp.add_argument("--agent", help="Writer identity (or BUS_FROM)")
+    sp.add_argument("--name", help="Stable name without the version, e.g. page-views-ucl")
+    sp.add_argument("--version", help="Label of this content, e.g. v3")
+    sp.add_argument("--path")
+    sp.add_argument("--sha256", help="Refuse the file unless it has this hash")
+    sp.add_argument("--message", type=int, help="Message that announced the version")
+    sp.add_argument("--expect", type=int, help="set, retire: refuse unless the name is at this revision (0 for a new name)")
+    sp.add_argument("--since", type=int, help="list: only rows changed after this log revision")
+    sp.add_argument("--note")
+    sp.add_argument("--reason", help="Why a retired artifact is no longer in force")
+    sp.add_argument("--all", action="store_true", default=None, help="List replaced and retired versions as well")
+    sp.set_defaults(func=cmd_record, fields=("name", "version", "path", "sha256", "message", "expect",
+                                             "since", "note", "reason", "all"))
+
+    sp = sub.add_parser("finding", help="Review findings and their state")
+    sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
+    sp.add_argument("action", choices=records.FINDING_ACTIONS)
+    sp.add_argument("--agent", help="Writer identity (or BUS_FROM)")
+    sp.add_argument("--id", help="Finding id SEQ.N")
+    sp.add_argument("--expect", type=int, help="accept, reopen: revision of the closure you have checked (closed.revision)")
+    sp.add_argument("--message", type=int, help="add: the review. list: filter. Otherwise the message that says so")
+    sp.add_argument("--severity", help="P0, P1, P2 or P3")
+    sp.add_argument("--text", help="One line, the details stay in the message")
+    sp.add_argument("--artifact", help="NAME@VERSION that carries the fix")
+    sp.add_argument("--reason")
+    sp.add_argument("--status", choices=records.FILTERS,
+                    help="list: default open. unchecked: closed, but not accepted by the reviewer")
+    sp.add_argument("--since", type=int, help="list: only findings changed after this log revision, in any status")
+    sp.add_argument("--topic")
+    sp.add_argument("--owner", help="Who has to act. list also returns findings without an owner")
+    sp.add_argument("--reviewer")
+    sp.set_defaults(func=cmd_record, fields=("id", "message", "severity", "text", "artifact", "reason",
+                                             "status", "topic", "owner", "reviewer", "since", "expect"))
 
     sp = sub.add_parser("sections", help="Fetch exact text without advancing a cursor")
     sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)

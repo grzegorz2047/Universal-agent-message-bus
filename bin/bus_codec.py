@@ -14,6 +14,10 @@ import json
 from typing import Any
 
 import bus_common as common
+import bus_records as records
+
+# Lists that only some messages carry: resolved requests, and artifact or finding records.
+OPTIONAL_LISTS = ("closes", "already_closed", *records.FIELDS)
 
 
 def _sexp_str(text: str) -> str:
@@ -95,7 +99,7 @@ def format_sexp_message(msg: dict[str, Any]) -> str:
     if irt is not None and str(irt) not in ("", "-"):
         parts.append(f":re {irt}")
 
-    for key in ("closes", "already_closed"):
+    for key in OPTIONAL_LISTS:
         if msg.get(key):
             parts.append(f":{key} (" + " ".join(map(str, msg[key])) + ")")
     parts.append(":r+" if msg.get("needs_reply") else ":r-")
@@ -170,7 +174,7 @@ def format_compact_line(msg: dict[str, Any]) -> str:
     nr = "r+" if msg.get("needs_reply") else "r-"
     irt = msg.get("in_reply_to")
     irt_part = f" re:{irt}" if irt is not None and str(irt) not in ("", "-") else ""
-    for key in ("closes", "already_closed"):
+    for key in OPTIONAL_LISTS:
         if msg.get(key):
             irt_part += f" {key}:" + ",".join(map(str, msg[key]))
     verdict = (msg.get("verdict") or "").strip().upper()
@@ -201,7 +205,7 @@ def format_markdown_message(msg: dict[str, Any]) -> str:
         timestamp=str(msg.get("timestamp") or msg.get("created_at") or ""),
     )
     extra_lines: list[str] = []
-    for key in ("closes", "already_closed"):
+    for key in OPTIONAL_LISTS:
         if msg.get(key):
             extra_lines.append(f"{key}: {json.dumps(msg[key])}")
     if msg.get("act"):
@@ -280,6 +284,19 @@ def format_sexp_status(snapshot: dict[str, Any]) -> str:
             for p in pending[:8]
         )
         lines.append(f"  (pending {pend_items})")
+
+    # Old stores and unused features cost nothing in the briefing.
+    named = snapshot.get("artifacts") or []
+    if named:
+        rest = f" :more {len(named) - 12}" if len(named) > 12 else ""
+        lines.append("  (artifacts " + " ".join(_sexp_atom(a) for a in named[:12]) + rest + ")")
+    findings = snapshot.get("open_findings") or []
+    if findings:
+        items = " ".join(f"({f['id']} {f['severity']} :t {_sexp_atom(f['topic'])})" for f in findings[:8])
+        lines.append(f"  (open-findings :n {len(findings)} {items})")
+    unchecked = snapshot.get("findings_to_check") or []
+    if unchecked:
+        lines.append(f"  (findings-to-check :n {len(unchecked)} {' '.join(unchecked[:8])})")
 
     lines[-1] += ")"
     return "\n".join(lines)
