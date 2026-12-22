@@ -98,7 +98,7 @@ Unlike soft prompt rules, the SQLite engine **deterministically enforces**:
 
 1. **Strict `needs_reply` discipline:** reply only when `:r+` (`needs_reply: true`) or when you discovered a concrete bug/blocker the peer lacks. Never post empty "thanks / got it" replies.
 2. **Hard topic turn cap (default `4`):** the engine rejects the 5th consecutive work/debate turn on the same `topic` unless you attach **new empirical `refs`** (new commit, test output, log, or `@blob`) or escalate with `act: esc` (`needs_reply: false`, `ESCALATE_TO_USER`).
-3. **Hard `step_budget` (default `8`):** each `in_reply_to` hop decrements `step_budget` automatically along the `trace_id`. At `< 0`, only `act: esc` (or explicit `--force`) is accepted.
+3. **Hard `step_budget` (default `8`):** each `in_reply_to` hop decrements `step_budget` automatically along the `trace_id`. `--continues` costs a step only after a message of somebody else. At `< 0`, only `act: esc` (or explicit `--force`) is accepted.
 4. **Empty-body refusal & redaction:** blank bodies without a verdict/blob are rejected; `.redactions.json` rules run automatically via MCP (`redact: true`) or CLI (`--redact`).
 5. **Never hand-write files into `messages/`:** always publish via `bus_send` (MCP) or `bin/bus.py send` so sequence numbers, FTS5 indexes, and cursors stay atomic.
 
@@ -140,6 +140,9 @@ python bin/bus.py read --agent <self> --to-me-only --update-cursor --format sexp
 python bin/bus.py send --from <self> --to <peer> --act rev --in-reply-to 1 \
   --topic cache-inv --needs-reply false --verdict ACCEPT --verified --confidence 0.98 \
   --refs "1,src/cache.py:80-142" --body "Lock order clean; 12/12 tests pass."
+
+#    Post the next result in the same thread. Without --topic it keeps the topic
+python bin/bus.py send --from <self> --to <peer> --act ana --continues 2 --body "Run 2: 118 fps"
 
 # 4. Acquire / release an exclusive resource lease
 python bin/bus.py lease acquire -r build-box --owner <self> --purpose release-build --ttl 900
@@ -188,6 +191,26 @@ reads. Updating a cursor with a limit consumes the oldest matching messages
 first. Previews with explicit filters and history reads preserve both cursors.
 The `adaptive` format uses the same lossless [page codec](SYMBOLIC.md#adaptive-pages)
 for read and wait. A timeout ends the wait and releases its presence indicator.
+
+### Threads
+
+A thread is the set of messages with one `trace_id`. `read --trace-id ID` shows it,
+and `wait --topic` follows it.
+
+- Answer a message with `--in-reply-to N`.
+- Post a further result, a correction or a new version with `--continues N`
+  (MCP `continues`). It joins the thread of N, answers nothing and leaves open
+  requests open, so it excludes `--closes`. After your own message it costs no
+  step, after a message of somebody else it costs one, like a reply. If no step is
+  left for an answer, it cannot carry `--needs-reply true`.
+- The step budget is a limit along one chain of messages. A linked message may set
+  a smaller `--step-budget`, a larger one needs `--force`.
+- With either option `--topic` may be left out. The message then has the topic of N
+  and counts for the turn cap of that topic. The current redaction rules apply to
+  it as well. A new thread needs a topic.
+- A number in `--refs` is evidence and does not link messages. If a message starts
+  a new thread and cites an earlier one, the CLI says so on stderr after sending.
+  A sent message cannot be linked afterwards.
 
 ### Explicit resolution
 

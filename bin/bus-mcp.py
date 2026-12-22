@@ -74,7 +74,8 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Canonical speech act (req|rev|ans|ana|prop|stat|fyi|ack|esc) or v1 kind.",
                 },
-                "topic": {"type": "string", "description": "Short topic slug (auto-normalized to kebab-case)."},
+                "topic": {"type": "string", "description": "Short topic slug (auto-normalized to kebab-case). "
+                          "Without it the topic of the message answered or continued."},
                 "body": {"type": "string", "description": "Concise factual body (plain text or sexp AST)."},
                 "needs_reply": {"type": "boolean", "default": False},
                 "closes": {"type": "array", "items": {"type": "integer", "minimum": 1},
@@ -94,6 +95,8 @@ TOOLS: list[dict[str, Any]] = [
                 "reopened": {"type": "array", "items": {"type": "string"},
                              "description": "Closures that do not hold, as ID@REVISION, with the reason in the body."},
                 "in_reply_to": {"type": ["integer", "string", "null"], "description": "Parent seq number if replying."},
+                "continues": {"type": "integer", "minimum": 1,
+                              "description": "Stay in the thread of this message without answering it, e.g. with the next result."},
                 "refs": {"type": "array", "items": {"type": "string"}, "description": "File:line, commit SHAs, seqs, or @blob refs."},
                 "verdict": {"type": "string", "enum": ["", "NONE", "ACCEPT", "REVISE", "BLOCKED", "GO", "NO_GO"]},
                 "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
@@ -110,7 +113,7 @@ TOOLS: list[dict[str, Any]] = [
                 "force": {"type": "boolean", "default": False, "description": "Override turn-cap or step-budget guard."},
                 "format": {"type": "string", "enum": ["sexp", "json"], "default": "sexp"},
             },
-            "required": ["act", "topic", "body"],
+            "required": ["act", "body"],
         },
     },
     {
@@ -472,8 +475,8 @@ class BusMCPServer:
                 if not sender:
                     return "error: 'from' agent is required (or pass --agent / BUS_FROM)", True
                 identity = self._resolve_agent(None)
-                if identity and sender != identity and args.get("in_reply_to") is not None:
-                    raise ValueError("a reply must use the configured server identity")
+                if identity and sender != identity and (args.get("in_reply_to") is not None or "continues" in args):
+                    raise ValueError("a reply or continuation must use the configured server identity")
                 if "closes" in args and (sender != identity or args["closes"] is None):
                     raise ValueError("closes requires the configured server identity and a list of request numbers")
                 # A dropped field would lose data without a word, as servers before the records do.
@@ -490,10 +493,11 @@ class BusMCPServer:
                     sender=sender,
                     recipients=recipients,
                     act_or_kind=str(args["act"]),
-                    topic=str(args["topic"]),
+                    topic=str(args["topic"]) if args.get("topic") is not None else None,
                     body=str(args.get("body", "")),
                     needs_reply=bool(args.get("needs_reply", False)),
                     in_reply_to=args.get("in_reply_to"),
+                    continues=args.get("continues"),
                     closes=args.get("closes"),
                     **recorded,
                     refs=args.get("refs") or [],
