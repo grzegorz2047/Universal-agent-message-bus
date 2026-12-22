@@ -26,6 +26,7 @@ import bus_common as common
 import bus_grammar as grammar
 import bus_hybrid as hybrid
 import bus_knowledge as ledger
+import bus_records as records
 import bus_store as store_mod
 
 SERVER_NAME = "universal-agent-message-bus"
@@ -79,6 +80,19 @@ TOOLS: list[dict[str, Any]] = [
                 "closes": {"type": "array", "items": {"type": "integer", "minimum": 1},
                            "minItems": 1, "uniqueItems": True,
                            "description": "Explicitly resolve only these requests. Requires the configured recipient identity."},
+                "artifacts": {"type": "array", "items": {"type": "string"},
+                              "description": "NAME@VERSION=ABSOLUTE_PATH entries that this message puts in force."},
+                "expect": {"type": "array", "items": {"type": "string"},
+                           "description": "NAME=REVISION you have seen, 0 for a new name. Needed to replace another agent's version."},
+                "findings": {"type": "array", "items": {"type": "string"},
+                             "description": "Review findings as 'P0..P3 one line'. Their ids are SEQ.1, SEQ.2 and so on."},
+                "fixed": {"type": "array", "items": {"type": "string"}, "description": "Finding ids closed as fixed."},
+                "rejected": {"type": "array", "items": {"type": "string"},
+                             "description": "Finding ids rejected, with the reason in the body."},
+                "accepted": {"type": "array", "items": {"type": "string"},
+                             "description": "Closures that you, the reviewer, confirm, as ID@REVISION from bus_status."},
+                "reopened": {"type": "array", "items": {"type": "string"},
+                             "description": "Closures that do not hold, as ID@REVISION, with the reason in the body."},
                 "in_reply_to": {"type": ["integer", "string", "null"], "description": "Parent seq number if replying."},
                 "refs": {"type": "array", "items": {"type": "string"}, "description": "File:line, commit SHAs, seqs, or @blob refs."},
                 "verdict": {"type": "string", "enum": ["", "NONE", "ACCEPT", "REVISE", "BLOCKED", "GO", "NO_GO"]},
@@ -167,6 +181,36 @@ TOOLS: list[dict[str, Any]] = [
                             "request_id": {"type": "string"},
                             "explain": {"type": "boolean", "description": "Include recheck causes in show."},
                         }},
+    },
+    {
+        "name": "bus_artifact",
+        "description": ("Which version of a named file is in force. set needs name, version and an absolute path, "
+                        "hashes the file and replaces the older version. check compares the files on disk with "
+                        "the recorded hashes. list with all=true includes replaced and retired versions."),
+        "inputSchema": {"type": "object", "additionalProperties": False, "required": ["action"], "properties": {
+            "action": {"type": "string", "enum": list(records.ARTIFACT_ACTIONS)},
+            "name": {"type": "string"}, "version": {"type": "string"}, "path": {"type": "string"},
+            "sha256": {"type": "string"}, "message": {"type": "integer", "minimum": 1},
+            "expect": {"type": "integer", "minimum": 0,
+                       "description": "Refuse unless the name is at this revision, 0 for a new name."},
+            "since": {"type": "integer", "minimum": 0},
+            "note": {"type": "string"}, "reason": {"type": "string"}, "all": {"type": "boolean"}}},
+    },
+    {
+        "name": "bus_finding",
+        "description": ("Review findings with a state. add needs message, severity and text. fix needs the message or "
+                        "the artifact NAME@VERSION that closed it, reject and reopen a reason or a message. "
+                        "accept is for the reviewer. accept and reopen need expect, the closed.revision of the "
+                        "closure they answer. "
+                        "list returns open findings, filtered by topic, owner, reviewer, message or status."),
+        "inputSchema": {"type": "object", "additionalProperties": False, "required": ["action"], "properties": {
+            "action": {"type": "string", "enum": list(records.FINDING_ACTIONS)},
+            "id": {"type": "string", "description": "SEQ.N"}, "expect": {"type": "integer", "minimum": 1}, "message": {"type": "integer", "minimum": 1},
+            "severity": {"type": "string", "enum": list(records.SEVERITIES)}, "text": {"type": "string"},
+            "artifact": {"type": "string"}, "reason": {"type": "string"},
+            "status": {"type": "string", "enum": list(records.FILTERS)},
+            "since": {"type": "integer", "minimum": 0, "description": "Only findings changed after this revision."},
+            "topic": {"type": "string"}, "owner": {"type": "string"}, "reviewer": {"type": "string"}}},
     },
     {
         "name": "bus_sections",
@@ -271,6 +315,8 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+SEND_PROPERTIES = next(t for t in TOOLS if t["name"] == "bus_send")["inputSchema"]["properties"]
+
 RESOURCES: list[dict[str, Any]] = [
     {
         "uri": "bus://knowledge",
@@ -336,6 +382,12 @@ class BusMCPServer:
         raw = (explicit or "").strip() or self.default_agent or os.environ.get("BUS_FROM", "").strip()
         return common.validate_agent_name(raw) if raw else None
 
+    @staticmethod
+    def _absolute(path: Any) -> None:
+        # The caller does not know the working directory of this server.
+        if not isinstance(path, str) or not Path(path).expanduser().is_absolute():
+            raise ValueError("an artifact path must be absolute")
+
     def _resolve_recipients(self, sender: str, explicit_to: list[str] | None) -> list[str]:
         if explicit_to:
             return explicit_to
@@ -400,6 +452,15 @@ class BusMCPServer:
                     raise ValueError("a reply must use the configured server identity")
                 if "closes" in args and (sender != identity or args["closes"] is None):
                     raise ValueError("closes requires the configured server identity and a list of request numbers")
+                # A dropped field would lose data without a word, as servers before the records do.
+                unknown = set(args) - set(SEND_PROPERTIES)
+                if unknown:
+                    raise ValueError(f"unknown bus_send fields: {', '.join(sorted(unknown))}")
+                recorded = {k: args.get(k) for k in records.SEND_FIELDS}
+                if any(recorded.values()) and sender != identity:
+                    raise ValueError("artifact and finding records require the configured server identity")
+                for spec in recorded["artifacts"] or []:
+                    self._absolute(records.parse_artifact(spec)["path"])
                 recipients = self._resolve_recipients(sender, args.get("to"))
                 msg = self.store.send(
                     sender=sender,
@@ -410,6 +471,7 @@ class BusMCPServer:
                     needs_reply=bool(args.get("needs_reply", False)),
                     in_reply_to=args.get("in_reply_to"),
                     closes=args.get("closes"),
+                    **recorded,
                     refs=args.get("refs") or [],
                     verdict=args.get("verdict"),
                     confidence=args.get("confidence"),
@@ -428,7 +490,8 @@ class BusMCPServer:
                 if fmt == "json":
                     return json.dumps(msg, ensure_ascii=False, indent=2), False
                 if msg["dialect"] == "hybrid":
-                    return f"(sent :seq {msg['seq']} :tr {msg['trace_id']} :b {msg['step_budget']})", False
+                    carried = "".join(f" :{k} ({' '.join(msg[k])})" for k in records.FIELDS if msg.get(k))
+                    return f"(sent :seq {msg['seq']} :tr {msg['trace_id']} :b {msg['step_budget']}{carried})", False
                 return f"(sent :seq {msg['seq']} :tr {msg['trace_id']} :b {msg['step_budget']})\n{codec.format_sexp_message(msg)}", False
 
             if name == "bus_read":
@@ -492,6 +555,17 @@ class BusMCPServer:
                 if "action" not in args:
                     raise ValueError("missing action")
                 result = self.store.knowledge(agent=self._resolve_agent(None), **args)
+                return json.dumps(result, ensure_ascii=False, separators=(",", ":")), False
+
+            if name in ("bus_artifact", "bus_finding"):
+                if "agent" in args or "from" in args or "redact" in args:
+                    raise ValueError("use the configured server identity and redaction rules")
+                if "action" not in args:
+                    raise ValueError("missing action")
+                if args.get("path") is not None:
+                    self._absolute(args["path"])
+                run = self.store.artifact if name == "bus_artifact" else self.store.finding
+                result = run(agent=self._resolve_agent(None), **args)
                 return json.dumps(result, ensure_ascii=False, separators=(",", ":")), False
 
             if name == "bus_sections":

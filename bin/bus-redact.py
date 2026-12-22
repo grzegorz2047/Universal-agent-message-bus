@@ -21,18 +21,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bus_common as common
 
 
+RULE_DEFAULTS = {"pattern": "", "replacement": "[REDACTED]", "regex": False, "ignore_case": True}
+
+
 def load_rules(config_path: Path) -> list[tuple[re.Pattern[str], str]]:
+    """Raise ValueError for anything malformed. A misspelled key must not mean "nothing to hide"."""
     data = json.loads(config_path.read_text(encoding="utf-8"))
-    raw_rules = data.get("rules", [])
+    raw_rules = data.get("rules") if isinstance(data, dict) else None
+    if not isinstance(raw_rules, list):
+        raise ValueError('expected {"rules": [...]}, an empty list means no rules')
     compiled: list[tuple[re.Pattern[str], str]] = []
-    for entry in raw_rules:
-        pattern = entry["pattern"]
-        replacement = entry.get("replacement", "[REDACTED]")
-        is_regex = bool(entry.get("regex", False))
-        ignore_case = bool(entry.get("ignore_case", True))
-        flags = re.IGNORECASE if ignore_case else 0
-        expr = pattern if is_regex else re.escape(pattern)
-        compiled.append((re.compile(expr, flags), replacement))
+    for number, entry in enumerate(raw_rules, 1):
+        # Never quote the rule itself, it names what has to stay private.
+        if not isinstance(entry, dict) or set(entry) - set(RULE_DEFAULTS):
+            raise ValueError(f"rule {number}: allowed keys are {', '.join(RULE_DEFAULTS)}")
+        rule = {**RULE_DEFAULTS, **entry}
+        for key, default in RULE_DEFAULTS.items():
+            if type(rule[key]) is not type(default):
+                raise ValueError(f"rule {number}: {key} must be a {type(default).__name__}")
+        if not rule["pattern"]:
+            raise ValueError(f"rule {number}: pattern is missing or empty")
+        flags = re.IGNORECASE if rule["ignore_case"] else 0
+        try:
+            regex = re.compile(rule["pattern"] if rule["regex"] else re.escape(rule["pattern"]), flags)
+        except re.error as exc:
+            raise ValueError(f"rule {number}: invalid regular expression") from exc
+        compiled.append((regex, rule["replacement"]))
     return compiled
 
 
@@ -71,7 +85,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         rules: list[tuple[re.Pattern[str], str]] = []
     else:
-        rules = load_rules(cfg)
+        try:
+            rules = load_rules(cfg)
+        except ValueError as exc:
+            print(f"bus-redact: invalid redaction config: {exc}", file=sys.stderr)
+            return 2
 
     if args.input == "-":
         text = sys.stdin.buffer.read().decode("utf-8")

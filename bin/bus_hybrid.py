@@ -5,6 +5,8 @@ import json
 import re
 from collections import defaultdict
 
+import bus_records as records
+
 # Section boundaries are part of v1. Keep them independent of reader preferences.
 SECTION_BYTES = 1200
 INLINE_BYTES = 1200
@@ -106,7 +108,7 @@ def label(part, authored):
 def view(message, text):
     authored = message["dialect"] == "hybrid"
     meta = {k: message[k] for k in ("seq", "from", "to", "act", "topic", "dialect", "trace_id",
-            "step_budget", "in_reply_to", "closes", "already_closed", "needs_reply", "verdict", "verified", "confidence",
+            "step_budget", "in_reply_to", "closes", "already_closed", *records.FIELDS, "needs_reply", "verdict", "verified", "confidence",
             "assumptions", "unknowns", "refs", "blob_refs")
             if message.get(k) not in (None, "", [])}
     full = {**meta, "partial": False, "body": text}

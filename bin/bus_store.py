@@ -35,6 +35,7 @@ import bus_grammar as grammar
 import bus_hybrid as hybrid
 import bus_knowledge as ledger
 import bus_language as lang
+import bus_records as records
 
 SCHEMA_VERSION = 2
 
@@ -146,18 +147,24 @@ def normalize_confidence(raw: float | str | None) -> float | None:
 
 
 def _load_redactor(bus_dir: Path, explicit_cfg: str | None = None) -> tuple[Any, list[Any]] | None:
+    """The optional default rules may be absent. Rules that the caller names must load."""
     redact_path = Path(__file__).resolve().parent / "bus-redact.py"
-    if not redact_path.is_file():
-        return None
-    spec = importlib.util.spec_from_file_location("bus_redact_v2", redact_path)
+    spec = importlib.util.spec_from_file_location("bus_redact_v2", redact_path) if redact_path.is_file() else None
     if not spec or not spec.loader:
+        if explicit_cfg:
+            raise ValueError("cannot redact: bus-redact.py is missing")
         return None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     cfg = mod.resolve_config_path(explicit_cfg, bus_dir)
     if cfg is None or not cfg.is_file():
+        if explicit_cfg:
+            raise ValueError(f"redaction config not found: {explicit_cfg}")
         return None
-    return mod, mod.load_rules(cfg)
+    try:
+        return mod, mod.load_rules(cfg)
+    except (ValueError, OSError) as exc:
+        raise ValueError(f"invalid redaction config {cfg.name}: {exc}") from exc
 
 
 def deduplicate_env_tokens(env_block: str) -> str:
@@ -405,6 +412,8 @@ class BusStore:
             for stmt in schema_stmts:
                 conn.execute(stmt)
             conn.execute(ledger.SCHEMA)
+            for stmt in records.SCHEMA:
+                conn.execute(stmt)
 
             # Older v2 databases had one cursor. Preserve their high-water mark
             # in both views. The write transaction serializes concurrent upgrades.
@@ -450,7 +459,7 @@ class BusStore:
         if self.db_path.is_file():
             with self._read_conn() as conn:
                 required = {"reply_cancellations", "reply_closures", "env_spans", "env_variants", "v1_imports",
-                            "knowledge_events"}
+                            "knowledge_events", "record_events"}
                 tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
                 if required.issubset(row[0] for row in tables):
                     self._ready = True
@@ -683,16 +692,39 @@ class BusStore:
         out.append(body[cursor:])
         return "".join(out)
 
-    def knowledge(self, action, *, agent=None, **args):
-        """Use the bus identity and configured redaction rules for all claim writes."""
-        redactor = _load_redactor(self.bus_dir, None) if action in ledger.WRITES else None
-        if "redact" in args:
-            raise ValueError("knowledge redaction cannot be overridden")
+    def _cleaner(self, extra_config: str | None = None):
+        """The rules of this bus as a function, plus those of an explicit file. Without rules a no-op."""
+        loaded = [_load_redactor(self.bus_dir, cfg) for cfg in dict.fromkeys((None, extra_config))]
 
         def clean(text):
-            return redactor[0].apply_redactions(text, redactor[1]) if redactor else text
+            for redactor in loaded:
+                if redactor:
+                    text = redactor[0].apply_redactions(text, redactor[1])
+            return text
+        return clean
 
+    def knowledge(self, action, *, agent=None, **args):
+        """Use the bus identity and configured redaction rules for all claim writes."""
+        if "redact" in args:
+            raise ValueError("knowledge redaction cannot be overridden")
+        clean = self._cleaner() if action in ledger.WRITES else str
         return ledger.command(self, action, agent=agent, redact=clean, **args)
+
+    def artifact(self, action, *, agent=None, **args):
+        """Current version of each named file: set, retire, list, check."""
+        if "redact" in args:
+            raise ValueError("artifact redaction cannot be overridden")
+        clean = self._cleaner() if action in records.ARTIFACT_WRITES else str
+        return records.command(self, "artifact", action, agent=agent, redact=clean, **args)
+
+    def finding(self, action, *, agent=None, **args):
+        """Review points with a state: add, fix, reject, reopen, list."""
+        if "redact" in args:
+            raise ValueError("finding redaction cannot be overridden")
+        if args.get("topic") is not None:
+            args["topic"] = normalize_topic(args["topic"])
+        clean = self._cleaner() if action in records.FINDING_WRITES else str
+        return records.command(self, "finding", action, agent=agent, redact=clean, **args)
 
     @staticmethod
     def _attach_closures(conn, messages):
@@ -710,6 +742,7 @@ class BusStore:
                 msg.setdefault("closes", []).append(request)
                 if duplicate:
                     msg.setdefault("already_closed", []).append(request)
+        records.attach(conn, messages)
         return messages
 
     def _closure_targets(self, conn, sender, recipients, closes):
@@ -746,6 +779,13 @@ class BusStore:
         needs_reply: bool = False,
         in_reply_to: int | str | None = None,
         closes: list[int] | None = None,
+        artifacts: list[str] | None = None,
+        expect: list[str] | None = None,
+        findings: list[str] | None = None,
+        fixed: list[str] | None = None,
+        rejected: list[str] | None = None,
+        accepted: list[str] | None = None,
+        reopened: list[str] | None = None,
         refs: list[str] | None = None,
         verdict: str | None = None,
         confidence: float | None = None,
@@ -826,6 +866,11 @@ class BusStore:
             raise ValueError("empty message body refused (provide body, verdict, blob_payload, or allow_empty=True)")
 
         ts = timestamp or now_iso()
+        plan = None
+        if artifacts or expect or findings or fixed or rejected or accepted or reopened:
+            plan = records.prepare_send(self._cleaner(redact_config), artifacts=artifacts, expect=expect,
+                                        findings=findings, fixed=fixed, rejected=rejected,
+                                        accepted=accepted, reopened=reopened)
 
         with self._write_tx() as conn:
             # Validate against the same snapshot used for insertion. A second
@@ -978,6 +1023,9 @@ class BusStore:
                 resolved_trace = f"t-{seq}"
                 conn.execute("UPDATE messages SET trace_id = ? WHERE seq = ?", (resolved_trace, seq))
 
+            if plan:
+                records.record_send(conn, clean_sender, seq, plan)
+
             # Update sender presence without advancing sender's read cursor!
             conn.execute(
                 """
@@ -990,7 +1038,7 @@ class BusStore:
 
             row = conn.execute("SELECT * FROM messages WHERE seq = ?", (seq,)).fetchone()
             msg = self._row_to_msg(row)
-            if targets:
+            if targets or plan:
                 self._attach_closures(conn, [msg])
 
         if learn:
@@ -1563,6 +1611,10 @@ class BusStore:
                              for r in conn.execute("SELECT to_agents FROM messages WHERE seq>? AND from_agent!=?",
                                                    (inbox, clean_agent)))
                 pending = self._pending(conn, clean_agent)
+            in_force = records.in_force(conn)
+            open_findings = records.open_for(conn, clean_agent)
+            unchecked = [f"{f['id']}@{f['closed']['revision']}" for f in records.to_check(conn, clean_agent)] \
+                if clean_agent else []
 
         snap: dict[str, Any] = {
             "latest_seq": latest_seq,
@@ -1571,10 +1623,12 @@ class BusStore:
             "leases": leases,
             "state": state,
             "cursors": cursors,
+            "artifacts": [f"{a['name']}@{a['version']}" for a in in_force],
+            "open_findings": [{k: f[k] for k in ("id", "severity", "topic", "owner")} for f in open_findings],
         }
         if clean_agent:
             snap.update(agent=clean_agent, unread_count=unread, pending_reply_count=len(pending),
-                        pending_replies=pending)
+                        pending_replies=pending, findings_to_check=unchecked)
         return snap
 
     def export_markdown(self, out_dir: Path | None = None, since: int = 0) -> int:

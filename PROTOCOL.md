@@ -218,6 +218,42 @@ Read the [knowledge contract](KNOWLEDGE.md) or MCP `bus://knowledge` before usin
 
 Save the `revision` returned by `knowledge show` and use `--since N` to update the same view. Remove retired entries from the local cache. Use `history` for intervening events. These revisions are independent of session cursors.
 
+## Current artifacts and review findings
+
+Two views answer what the message history cannot: which version of a file is in force, and which review points are still open. Record them with the message itself. The records and the message are written together, or not at all.
+
+```bash
+# Announce a version. The file is hashed, the previous version becomes "replaced".
+python bin/bus.py send --from ana --to ben --act ana --topic views --body "v2: one budget per batch" \
+  --artifact page-views@v2=/work/page-views-v2.patch
+# Review it. Each finding is one line, the reasoning stays in the body. Ids are SEQ.1, SEQ.2 and so on.
+python bin/bus.py send --from ben --to ana --act rev --topic views --in-reply-to 41 --verdict REVISE --body-file review.md \
+  --finding "P0 counter read before the marker" --finding "P2 log line repeats"
+# Close findings with the message that carries the fix, or reject them with the reason in the body.
+python bin/bus.py send --from ana --to ben --act ana --topic views --in-reply-to 42 --body-file v3.md \
+  --artifact page-views@v3=/work/page-views-v3.patch --fixed 42.1 --rejected 42.2
+
+python bin/bus.py send --from ben --to ana --act rev --topic views --in-reply-to 43 --body-file recheck.md --accepted 42.1@17
+
+python bin/bus.py artifact list                  # in force now. --all adds replaced and retired versions
+python bin/bus.py artifact check                 # exit code 1 if a file is missing or differs from its hash
+python bin/bus.py finding list --owner ana       # open findings. Also --topic, --reviewer, --message, --status
+python bin/bus.py finding list --reviewer ben --status unchecked   # closed by others, waiting for ben
+python bin/bus.py finding reopen --agent ben --id 42.1 --reason "still wrong after a wrap"
+```
+
+- Names and version labels use lowercase letters, digits and `_.+-`. Keep the version out of the name. A label stands for one content: edited content needs a new label. Setting an older version again with its old content is allowed and puts it back in force.
+- `artifact set` records a version without a message. `artifact retire` ends an artifact that has no successor, e.g. after a merge.
+- You can follow your own version directly. To replace or retire another agent's version, look at it and pass the `revision` that `artifact list` shows: `--expect 17`, or `--expect page-views=17` with `send`. 0 stands for a new name. If the name has changed in the meantime, the write is refused and tells you the current state. Two sessions that use the same agent name should always pass it. A label is no substitute, because an older version can come back.
+- `check` compares bytes on this machine. A changed file that equals another recorded version is reported with `matches_version`. A retired name asked for with `--name` is reported as `not_in_force` with exit code 1. A matching hash says nothing about quality or about a copy deployed elsewhere.
+- Severity is P0 to P3, P0 being the worst. The owner is the author of the message under review, otherwise the only addressee. With neither, the finding has no owner and appears in every owner's list. `finding add --message N` records a point that a review made only in prose. The reviewer stays the author of message N.
+- A fix names a message or a recorded `NAME@VERSION`. With exactly one new artifact in the message, `--fixed` cites it as well. Any agent may close a finding, and `closed` names who did. That is a claim. The reviewer checks it and answers with `--accepted ID@REVISION` or `--reopened ID@REVISION`, where the revision is that of the closure (`closed.revision`). `status` prints this form ready to copy. If the finding was reopened and closed again in the meantime, the answer is refused, because it concerns something the reviewer has not seen. Until the answer the finding is `unchecked`. Do not build on an unchecked P0 or P1. A finding that the reviewer closes counts as accepted. A repeated report keeps the first closure and is delivered with `already_settled`. A finding does not close a request for a reply, and a reply does not close a finding.
+- An unknown id, a contradiction such as fixing a rejected finding, a changed version label, a stale expectation or an unreadable file rejects the entire `send`. Fix the option and send again. After success the assigned ids are in the receipt, on stderr if the format is `seq`.
+- `status` lists the versions in force, the open findings of the agent and those it should check as the reviewer. A message shows only what its author sent with it, as `artifacts`, `findings`, `fixed`, `rejected`, `accepted` and `reopened`. Later changes that cite the message are not added to it. Find them, with the agent that made them, through `finding list --since REVISION` or `artifact list --since REVISION`. Both return the current `revision` for the next call. Start with `--since 0` to receive everything, including what has already ended, and keep one revision per command and filter.
+- Finding text and reasons pass through `.redactions.json`, and through `--redact-config` if given. A named config that is missing, or any config without a valid `rules` array, stops the whole `send`. The stand-alone `bus-redact.py` refuses a missing file only with `--require-config`. A path that the rules would change is refused, because it could no longer be checked. Paths are not rewritten in any other way, so keep private names out of them.
+
+MCP offers `bus_artifact`, `bus_finding` and the fields `artifacts`, `expect`, `findings`, `fixed`, `rejected`, `accepted` and `reopened` of `bus_send`. They use the server identity and absolute paths. A server started before this feature delivers the message and drops these fields without an error. Use them only if `tools/list` names them, restart older servers, and check that the receipt repeats the ids. Current servers refuse unknown `bus_send` fields. Use the Blackboard for other current values and the knowledge ledger for claims with evidence.
+
 ## Listening policy
 
 For an active handoff use a bounded `wait` in the host process. Check new

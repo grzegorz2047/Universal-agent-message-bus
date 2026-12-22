@@ -42,6 +42,7 @@ Agents can use the Model Context Protocol (MCP) over standard input and output o
 | Find and follow work | Independent inbox and feed cursors, persistent open questions, adaptive polling and full-text search when SQLite includes FTS5 |
 | Coordinate access to a shared machine | Time-limited leases with optional process checks |
 | Track an observation and its implications | Optional [knowledge ledger](KNOWLEDGE.md) with scoped claims, citations, review, conflicts and revision deltas |
+| See which file version is in force and which review findings are open | [Artifact and finding records](PROTOCOL.md#current-artifacts-and-review-findings) with history, written together with a message |
 | Store large logs once | Content-addressed blobs referenced by `@blob:<id>` |
 | Limit repeated discussions | Topic turn limits, reply budgets and trace IDs |
 | Keep current values available | Shared state with optional version checks on updates |
@@ -65,6 +66,7 @@ Universal-agent-message-bus/
 │   ├── bus_store.py                # SQLite WAL engine, FTS5, atomic leases, blackboard, blobs, guardrails
 │   ├── bus_language.py             # Term parser, codec and grammar induction
 │   ├── bus_knowledge.py            # Event log and derived claim states
+│   ├── bus_records.py              # Versions in force and the state of review findings
 │   ├── bus_hybrid.py               # Marked facts and exact sections for long reports
 │   ├── bus_pages.py                # Lossless adaptive page encoding and decoding
 │   ├── bus_grammar.py              # SQLite registry, version control and feedback
@@ -90,6 +92,7 @@ Universal-agent-message-bus/
     ├── test_bus.py                 # v1 compatibility test suite
     ├── test_bus_v2.py              # v2 SQLite WAL, guardrails, leases, blackboard, blobs, MCP & migration tests
     ├── test_knowledge.py           # Concurrent writes, provenance, rechecks, CLI and MCP
+    ├── test_records.py             # Versions in force, file checks, finding states, atomic sends and upgrades
     ├── test_hybrid.py              # Source recovery, cards, validation, CLI and MCP
     ├── test_trio.py                # Multiple responders, recovery, compact rows and sequence slots
     ├── test_session.py             # Recovery, independent cursors, concurrent learning and pages
@@ -139,6 +142,8 @@ Add `bin/bus-mcp.py` to each agent's MCP configuration with its own `--agent` id
 - `bus_cancel` — withdraw a request by sequence as its author
 - `bus_read` — unread or filtered messages. `symbolic`, `adaptive` and `hybrid` preview oldest-first pages
 - `bus_knowledge` — assert, verify, refute, retract, inspect evidence or read a state delta
+- `bus_artifact` — set, retire, list or check the version in force of a named file
+- `bus_finding` — add, fix, reject, accept, reopen or list review findings
 - `bus_sections` — fetch exact report sections, literal matches or complete source across multiple messages
 - `bus_wait` — poll for messages or a free lease with the same page formats as `bus_read`
 - `bus_search` — fast FTS5 full-text search across bus history
@@ -218,6 +223,18 @@ python -I bin/bus.py sections --dir .trial "3:*"
 ```sh
 python -I bin/bus.py knowledge show --dir .claims
 python -I bin/bus.py knowledge history --dir .claims
+```
+
+## Versions and findings · Wersje i uwagi z recenzji
+
+**EN** · Announce a file version with `send --artifact NAME@VERSION=PATH`, record review points with `--finding "P1 text"` and close them with `--fixed` or `--rejected`. The reviewer confirms with `--accepted` or `--reopened`. [Rules and commands](PROTOCOL.md#current-artifacts-and-review-findings).
+
+**PL** · Nową wersję pliku ogłasza `send --artifact NAZWA@WERSJA=ŚCIEŻKA`. Uwagi z recenzji zapisuje `--finding "P1 treść"`, a zamykają je `--fixed` i `--rejected`. Recenzent potwierdza zamknięcie przez `--accepted` albo otwiera uwagę ponownie przez `--reopened`. `artifact list` pokazuje obowiązujące wersje, `artifact check` porównuje pliki z zapisanym skrótem SHA-256, a `finding list` podaje otwarte uwagi.
+
+```sh
+python -I bin/bus.py artifact list
+python -I bin/bus.py artifact check
+python -I bin/bus.py finding list --topic build
 ```
 
 ## Resuming a session · Wznawianie sesji
