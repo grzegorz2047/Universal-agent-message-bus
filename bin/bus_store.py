@@ -789,10 +789,11 @@ class BusStore:
         sender: str,
         recipients: list[str] | None,
         act_or_kind: str,
-        topic: str,
+        topic: str | None = None,
         body: str,
         needs_reply: bool = False,
         in_reply_to: int | str | None = None,
+        continues: int | None = None,
         closes: list[int] | None = None,
         artifacts: list[str] | None = None,
         expect: list[str] | None = None,
@@ -831,7 +832,7 @@ class BusStore:
         if not clean_to:
             clean_to = ["all"]
         act, kind = normalize_act_and_kind(act_or_kind)
-        clean_topic = normalize_topic(topic)
+        clean_topic = normalize_topic(topic) if topic is not None else None
         clean_verdict = normalize_verdict(verdict)
         clean_conf = normalize_confidence(confidence)
         clean_dialect = (dialect or "text").strip().lower()
@@ -841,6 +842,19 @@ class BusStore:
         irt_int: int | None = None
         if in_reply_to is not None and str(in_reply_to).strip() not in ("", "-", "none", "null"):
             irt_int = int(str(in_reply_to).strip())
+            # Scripts pass 0 for no parent, so only what SQLite cannot hold is refused.
+            if abs(irt_int) >= 2**63:
+                raise ValueError("in_reply_to is not the number of a message")
+        if continues is not None:
+            if type(continues) is not int or not 0 < continues < 2**63:
+                raise ValueError("continues is the number of a message")
+            if closes:
+                raise ValueError("a continuation closes no request, answer with in_reply_to and closes")
+            if irt_int is not None or (trace_id or "").strip():
+                raise ValueError("use one of continues, in_reply_to and trace_id")
+        linked = continues if continues is not None else irt_int
+        if clean_topic is None and linked is None:
+            raise ValueError("a topic is required, unless the message answers or continues another one")
 
         clean_refs = [r.strip() for r in (refs or []) if r and r.strip() and r.strip() != "-"]
         clean_assumptions = [a.strip() for a in (assumptions or []) if a and a.strip()]
@@ -859,6 +873,7 @@ class BusStore:
             clean_body = lang.dump(term)
             auto_dedup_env = False
 
+        redact_topic = normalize_topic
         if redact or redact_config:
             loaded = _load_redactor(self.bus_dir, redact_config)
             if loaded is not None:
@@ -869,7 +884,11 @@ class BusStore:
                     lang.parse(clean_body)
                 else:
                     clean_body = mod.apply_redactions(clean_body, rules)
-                clean_topic = normalize_topic(mod.apply_redactions(clean_topic, rules))
+
+                def redact_topic(name: str) -> str:
+                    return normalize_topic(mod.apply_redactions(name, rules))
+                if clean_topic is not None:
+                    clean_topic = redact_topic(clean_topic)
                 clean_assumptions = [mod.apply_redactions(a, rules) for a in clean_assumptions]
                 clean_unknowns = [mod.apply_redactions(u, rules) for u in clean_unknowns]
 
@@ -906,27 +925,48 @@ class BusStore:
                 )
             )
 
-            # 1. Resolve trace_id & step_budget from parent if replying.
+            # 1. Resolve trace_id, step_budget and a missing topic from the message that this one is linked to.
             resolved_trace = (trace_id or "").strip()
             resolved_budget = step_budget
-            if irt_int is not None:
+            inherited = ""
+            if linked is not None:
                 parent = conn.execute(
-                    "SELECT trace_id, step_budget FROM messages WHERE seq = ?",
-                    (irt_int,),
+                    "SELECT trace_id, step_budget, topic, from_agent FROM messages WHERE seq = ?",
+                    (linked,),
                 ).fetchone()
+                if parent is None and (continues is not None or clean_topic is None):
+                    raise ValueError(f"there is no message #{linked}")
                 if parent:
                     if not resolved_trace:
                         resolved_trace = parent["trace_id"]
-                    if resolved_budget is None:
-                        resolved_budget = int(parent["step_budget"]) - 1
+                    if not force or resolved_budget is None:
+                        # Going on after one's own message is free. After a peer's it costs a step like
+                        # a reply, or two agents could talk past the limit by continuing each other.
+                        free = continues is not None and parent["from_agent"] == clean_sender
+                        left = int(parent["step_budget"]) - (0 if free else 1)
+                        if resolved_budget is None:
+                            resolved_budget = left
+                        elif resolved_budget > (max(left, 0) if act == "esc" else left):
+                            raise StepBudgetExhaustedError(
+                                f"step_budget {resolved_budget} is more than the {max(left, 0)} left after #{linked}. "
+                                "Ask for less or pass force=True to raise it.")
+                    if clean_topic is None:
+                        # The rules may be newer than the topic.
+                        clean_topic = redact_topic(parent["topic"])
+                        inherited = f", taken from #{linked},"
             if resolved_budget is None:
                 resolved_budget = default_budget
 
             if resolved_budget < 0 and act != "esc" and not force:
                 raise StepBudgetExhaustedError(
-                    f"step_budget exhausted on trace {resolved_trace or '?'} (reply to #{irt_int}). "
+                    f"step_budget exhausted on trace {resolved_trace or '?'} (linked to #{linked}). "
                     "Escalate with act='esc' (needs_reply=false) or pass force=True to reset budget."
                 )
+
+            if continues is not None and needs_reply and resolved_budget <= 0 and act != "esc" and not force:
+                raise StepBudgetExhaustedError(
+                    f"no step is left on trace {resolved_trace} for the reply that this message needs. "
+                    "Ask in a new thread, escalate with act='esc' or pass force=True.")
 
             # 2. Hard turn-cap enforcement per topic (only counts debate/work turns, not routine status/fyi/esc).
             if eff_max_turns > 0 and act not in ("esc", "stat", "fyi", "ack") and not force:
@@ -957,7 +997,7 @@ class BusStore:
                 new_current_refs = set(clean_refs) - seen_refs
                 if not new_current_refs and turns_since_evidence >= eff_max_turns:
                     raise TurnCapExceededError(
-                        f"topic '{clean_topic}' reached turn cap ({eff_max_turns}) without new empirical refs. "
+                        f"topic '{clean_topic}'{inherited} reached turn cap ({eff_max_turns}) without new empirical refs. "
                         "Attach new evidence in refs, escalate with act='esc' (ESCALATE_TO_USER), or pass force=True."
                     )
 
@@ -1067,6 +1107,15 @@ class BusStore:
             self._write_mirror_md(msg)
 
         return msg
+
+    def cited_message(self, refs: Iterable[str], before: int) -> int | None:
+        """First earlier message that the refs name as N or #N."""
+        numbers = [int(m[1]) for m in (re.fullmatch(r"#?([0-9]{1,15})", r) for r in refs) if m]
+        if not numbers:
+            return None
+        with self._read_conn() as conn:
+            return next((n for n in numbers if 0 < n < before
+                         and conn.execute("SELECT 1 FROM messages WHERE seq=?", (n,)).fetchone()), None)
 
     def _write_mirror_md(self, msg: dict[str, Any]) -> Path:
         common.ensure_bus_dirs(self.bus_dir)

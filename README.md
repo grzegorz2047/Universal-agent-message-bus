@@ -95,6 +95,7 @@ Universal-agent-message-bus/
     ├── test_leases.py              # Sessions of one agent, tokens, older clients and launch scripts
     ├── test_records.py             # Versions in force, file checks, finding states, atomic sends and upgrades
     ├── test_hybrid.py              # Source recovery, cards, validation, CLI and MCP
+    ├── test_threads.py             # Continuing a thread, topic of the parent and the step budget
     ├── test_trio.py                # Multiple responders, recovery, compact rows and sequence slots
     ├── test_watch.py               # Waiting with an own position per session and topic filter
     ├── test_session.py             # Recovery, independent cursors, concurrent learning and pages

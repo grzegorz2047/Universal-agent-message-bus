@@ -136,6 +136,7 @@ def cmd_send(args: argparse.Namespace) -> int:
             body=body,
             needs_reply=needs_reply,
             in_reply_to=args.in_reply_to,
+            continues=args.continues,
             closes=[int(n) for n in args.closes.split(",")] if args.closes is not None else None,
             artifacts=args.artifact,
             findings=args.finding,
@@ -181,6 +182,17 @@ def cmd_send(args: argparse.Namespace) -> int:
         print(json.dumps(msg, indent=2, ensure_ascii=False))
     else:
         print(codec.format_sexp_message(msg))
+
+    if msg["in_reply_to"] is None and args.continues is None and not args.trace_id:
+        # The message is sent and its receipt is out. Nothing here may look like a failed send.
+        try:
+            sys.stdout.flush()
+            cited = store.cited_message(msg["refs"], msg["seq"])
+            if cited is not None:
+                print(f"bus send: #{msg['seq']} starts a new thread, although it cites #{cited}. If it belongs there, use "
+                      f"--in-reply-to {cited} for an answer or --continues {cited} next time", file=sys.stderr)
+        except Exception:
+            sys.stderr = None  # Python would flush it again at exit and end with code 120.
     return 0
 
 
@@ -528,8 +540,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--from", dest="sender", default=None)
     sp.add_argument("--to", default=None)
     sp.add_argument("--act", "--kind", dest="act", required=True, help="req|rev|ans|ana|prop|stat|fyi|ack|esc (or v1 kind)")
-    sp.add_argument("--topic", required=True)
+    sp.add_argument("--topic", help="Required for a new thread. Otherwise the topic of the message answered or continued")
     sp.add_argument("--in-reply-to", default=None)
+    sp.add_argument("--continues", type=int, metavar="SEQ",
+                    help="Stay in the thread of this message without answering it, for example with the next result")
     sp.add_argument("--closes", help="Exact comma-separated request numbers to resolve instead of inferring from parent")
     sp.add_argument("--artifact", action="append", metavar="NAME@VERSION=PATH",
                     help="Put this file version in force with the message (repeatable)")

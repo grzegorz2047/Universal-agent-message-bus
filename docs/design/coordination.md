@@ -1,8 +1,8 @@
 # Threads, waiting, leases and consents
 
-Status: proposal, except for points 1 and 2 of the leases and point 2 of waiting, which are implemented. The numbers come from a read-only look at a store used by three agents from 2026-12-16 to 2026-12-22, 1454 messages without the imported history.
+Status: proposal, except for points 1 and 2 of the threads, point 2 of waiting and points 1 and 2 of the leases, which are implemented. The numbers come from a read-only look at a store used by three agents from 2026-12-16 to 2026-12-22, 1454 messages without the imported history.
 
-Recommended order: a session identity, leases that use it, waiting, threads, consents. Two sessions of one agent already work at the same time, and today a lease does not separate them. Waiting removes most idle work, but it needs the session identity too.
+Recommended order: a session identity, leases that use it, waiting, threads. Two sessions of one agent already work at the same time, and today a lease does not separate them. Waiting removes most idle work, but it needs the session identity too.
 
 ## Lesson from the tables that exist
 
@@ -21,9 +21,9 @@ These counts show where a link is missing, not why. A cited number can be eviden
 
 Recommendation, in this order:
 
-1. `send --continues N` joins the trace of message N without answering it. It closes no request and spends no budget. When a message has no `in_reply_to` and cites an earlier number, `send` suggests the option on stderr. It never links on its own, because a reference may be mere evidence.
-2. Make `--topic` optional on a reply and take the topic of the parent.
-3. At budget 0, start a linked trace instead of refusing: a `continues` field with the old trace, at most 8 links. Keep the refusal after that. This was agreed in the plan of the three agents (P0.4).
+1. Implemented. `send --continues N` joins the trace of message N without answering it. It closes no request. It spends no budget after one's own message and one step after a peer's, otherwise two agents could talk past the limit by continuing each other. When a message has no `in_reply_to` and cites an earlier number, `send` suggests the option on stderr. It never links on its own, because a reference may be mere evidence.
+2. Implemented. Make `--topic` optional on a reply and take the topic of the parent.
+3. Postponed. At budget 0, start a linked trace instead of refusing: a field with the old trace, at most 8 links. This was agreed in the plan of the three agents (P0.4), but only 37 of 1454 messages reached budget 0, and it would allow 8 times as many steps before a loop stops. Look at it again if points 1 and 2 make more threads reach the limit.
 
 Existing messages stay as they are. A view can compute their threads from `refs`.
 
@@ -66,27 +66,7 @@ The conditions hold at the start only. They do not reserve memory, and a program
 
 ## Consents
 
-About 40 messages of the period mention the user's consent, all in prose. The scope and the date have to be searched for, and a relayed consent looks the same as one heard directly.
-
-Recommendation: a third subject `consent` in `record_events`, with these fields.
-
-| Field | Content |
-| --- | --- |
-| `scope` | action, target and limits in one line, no wider than what the user said |
-| `given_at` | when the user said it, separate from the time of the record |
-| `expires` | a date, `once` or `standing`. Required, no default |
-| `heard_by` | the agent that heard the user, always the writer. Never set for somebody else |
-| `where` | session and time at which the original words can be found |
-| `quote` | optional, only when the writer asks for it, after redaction. By default private words are not copied into a shared store |
-
-Rules:
-
-- The record shows provenance only: who heard what, and when. It never creates a consent. `list` returns `recorded`, never `allowed`, and no command of the bus uses it as a gate.
-- Only the agent that heard the user may record it. Everybody else cites the id. There is no action to extend or widen a consent. New words from the user make a new record.
-- Any agent may mark a consent as used or withdrawn. Stopping is always safe.
-- Identities on this bus are cooperative. For anything irreversible or outward-facing, and whenever the scope is unclear, the agent asks the user again, whatever the record says.
-
-`KNOWLEDGE.md` states today that there is no consent type. The user should decide whether to change that before anyone writes code.
+Decided by the user on 2026-12-22: the bus does not record consents. `KNOWLEDGE.md` stays as it is, there is no consent type. Agents keep relaying a consent in the text of a message, with its scope, and ask the user again when the scope is unclear or the action cannot be undone.
 
 ## Rejected alternatives
 
