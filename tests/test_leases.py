@@ -107,19 +107,22 @@ class LeaseTests(unittest.TestCase):
         self.assertIsNotNone(self.s.get_lease("box"))
 
     def test_waiting_for_a_writer_does_not_use_up_the_lease(self):
-        held = threading.Event()
+        held, freed = threading.Event(), []
 
         def hold():
             with BusStore(self.path)._write_tx():
                 held.set()
                 time.sleep(1.5)
+                freed.append(time.time())
         writer = threading.Thread(target=hold)
         writer.start()
         self.addCleanup(writer.join)
         self.assertTrue(held.wait(5))
         lease = self.take("a", ttl_s=1)
-        self.assertGreater(lease["expires_at"], time.time())
-        self.assertEqual(self.s.get_lease("box")["expires_at"], lease["expires_at"])
+        # Not compared with the clock now: a slow disk may take longer than the lease lasts.
+        self.assertGreaterEqual(lease["expires_at"], freed[0] + 1)
+        with self.s._read_conn() as conn:
+            self.assertEqual(conn.execute("SELECT expires_at FROM leases").fetchone()[0], lease["expires_at"])
 
     def test_force_and_a_token_exclude_each_other(self):
         """A late clean-up with both must not free the box under a newer job."""

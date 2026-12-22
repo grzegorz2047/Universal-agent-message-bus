@@ -275,7 +275,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
     agent = args.agent or os.environ.get("BUS_FROM", "").strip() or None
     store = store_mod.BusStore(bus_dir)
     try:
-        hybrid.check_cursor(args.format, args.update_cursor)
+        hybrid.check_cursor(args.format, args.update_cursor or args.watch)
         res = store.wait(
             agent=agent,
             since=args.since,
@@ -288,6 +288,13 @@ def cmd_wait(args: argparse.Namespace) -> int:
             parent_pid=args.parent_pid,
             batch_ms=args.batch_ms,
             limit=args.limit,
+            topics=args.topic or (),
+            not_topics=args.not_topic or (),
+            watch=args.watch,
+            session=common.resolve_session(args.session) if args.watch else None,
+            on_open=None if args.since is not None else lambda seq: print(
+                f"bus wait: new watch, it starts after message {seq}. For earlier ones: read --since SEQ",
+                file=sys.stderr, flush=True),
         )
     except ValueError as exc:
         print(f"bus wait: {exc}", file=sys.stderr)
@@ -301,6 +308,9 @@ def cmd_wait(args: argparse.Namespace) -> int:
         print(f"lease_free: {res['resource']}", flush=True)
         return 0
     _print_page(store, res["messages"], args)
+    if "watch" in res:
+        sys.stdout.flush()  # Only delivered messages count as seen.
+        store.confirm_watch(res["watch"])
     return 0
 
 
@@ -587,8 +597,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("wait", help="Adaptive low-latency SQLite watcher")
     sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
     sp.add_argument("--agent", default=None)
-    sp.add_argument("--since", type=int, default=None)
+    sp.add_argument("--since", type=int, default=None, help="Look after this message. With --watch: only where a new watch starts")
     sp.add_argument("--to-me-only", action="store_true")
+    sp.add_argument("--watch", action="store_true",
+                    help="Go on after the last message that this session got with the same filter (first time: from now on)")
+    sp.add_argument("--session", help="Whose watch (default: BUS_SESSION or the id set by the host)")
+    sp.add_argument("--topic", action="append", help="Only this topic and what was answered to it, also under another topic (repeatable)")
+    sp.add_argument("--not-topic", action="append", help="Everything that --topic would leave out (repeatable)")
     sp.add_argument("--batch-ms", type=int, default=0, help="Optional collection window for non-urgent messages")
     sp.add_argument("--on-lease-free", default=None, help="Also wake when this resource lease is released")
     sp.add_argument("--min-interval", type=float, default=0.2)

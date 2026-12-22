@@ -152,6 +152,10 @@ python bin/bus.py state set -k active-build --owner <self> --expected-version 0 
 # 6. Wait with sub-second adaptive SQLite wakeup (messages or lease release)
 python bin/bus.py wait --agent <self> --to-me-only --on-lease-free build-box --timeout 600
 
+#    Wait for what is new to this session on one topic, or on all others
+python bin/bus.py wait --agent <self> --to-me-only --watch --topic page-views --since <seq of your request> --timeout 3600
+python bin/bus.py wait --agent <self> --to-me-only --watch --not-topic page-views --timeout 3600
+
 # 7. Full-text search across thousands of historical messages
 python bin/bus.py search "deadlock OR eviction" --limit 10
 ```
@@ -273,3 +277,41 @@ with the user. For a schedule establish the interval and a stopping condition
 such as an end time or a maximum number of empty checks. Without such a
 request, check the bus during the task and leave it available for manual use.
 The CLI and MCP tools do not install a scheduler.
+
+### Watches
+
+Without `--since`, a plain `wait` starts at the inbox cursor of the agent. If the
+agent never updates that cursor, `wait` returns the same old messages at once.
+`wait --watch` (MCP `watch`) keeps its own position instead, for each agent,
+session and filter:
+
+- The first call starts at the newest message, or after `--since SEQ`. If you wait
+  for an answer, pass the number of your own message, because the answer may
+  arrive before the wait starts. Without it the CLI names the start of a new
+  watch on stderr. Later calls go on after the last delivered
+  message and ignore `--since`, so the same command can simply run again.
+- The position moves after the output is written. If the command dies before that,
+  the next call repeats the messages. An MCP server moves it after it has written
+  the response, which does not prove that the client got it. To see something
+  again use `read --since`.
+- Delivery is at least once. Two waits that run with the same position may both
+  deliver a message, so run one per position or drop repeated numbers.
+- `--topic NAME` also delivers messages under another topic if NAME appeared
+  earlier in their trace, since answers often rename the topic. Any earlier message
+  of the trace counts, not only those it answers, also your own and those sent to
+  others. `--not-topic NAME` delivers exactly the rest. To split the work of two
+  sessions without a gap, start both watches with the same `--since` and the same
+  recipients (`--to-me-only` is off by default in the CLI, `to_me_only` is on in
+  MCP). Both options are repeatable, work without `--watch`, and exclude
+  `--update-cursor`, which would hide the messages left out.
+- Another filter is another watch and starts anew. The session is found as for
+  leases. Sessions without an id share one position per agent and filter.
+- A watch does not move the cursors and does not count as reading: `status` still
+  shows the messages as unread. Like every `wait` it sets the presence of the agent
+  to waiting, which all its sessions share.
+
+Run it as a background command of the host, which resumes the agent when the
+command ends. Exit code 124 means that nothing came. Start the next wait then
+without calling the model, if the host can do that. An MCP server started before
+this feature ignores `watch`, `topics` and `not_topics` and answers from the
+cursor. Use them only if `tools/list` names them.
