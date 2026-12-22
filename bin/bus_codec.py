@@ -246,7 +246,9 @@ def format_sexp_status(snapshot: dict[str, Any]) -> str:
     leases = snapshot.get("leases") or []
     if leases:
         lease_items = " ".join(
-            f"({_sexp_atom(l['resource'])} :by {_sexp_atom(l['owner'])} :ttl {int(l['ttl_remaining_s'])}s"
+            f"({_sexp_atom(l['resource'])} :by {_sexp_atom(l['owner'])}"
+            + (f" :session {_sexp_atom(l['session'])}" if l.get("session") else "")
+            + f" :ttl {int(l['ttl_remaining_s'])}s"
             + (f" :why {_sexp_str(l['purpose'])}" if l.get("purpose") else "")
             + ")"
             for l in leases

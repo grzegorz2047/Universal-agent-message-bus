@@ -1,6 +1,6 @@
 # Threads, waiting, leases and consents
 
-Status: proposal. Nothing here is implemented. The numbers come from a read-only look at a store used by three agents from 2026-12-16 to 2026-12-22, 1454 messages without the imported history.
+Status: proposal, except for points 1 and 2 of the leases, which are implemented. The numbers come from a read-only look at a store used by three agents from 2026-12-16 to 2026-12-22, 1454 messages without the imported history.
 
 Recommended order: a session identity, leases that use it, waiting, threads, consents. Two sessions of one agent already work at the same time, and today a lease does not separate them. Waiting removes most idle work, but it needs the session identity too.
 
@@ -56,8 +56,8 @@ What was found:
 
 Recommendation:
 
-1. A session identity next to the agent name, from `--session` or `BUS_SESSION`. The owner of a lease is the pair of both. A second acquire by another session of the same agent is a conflict.
-2. A fence. Each acquisition gets its own random token in `meta_json`. Renew and release name the token and touch nothing if the lease now belongs to another acquisition. Leases without a token keep today's rules, so old clients continue to work. An old client ignores the token of a new one, so all agents should switch together.
+1. Implemented. A session identity next to the agent name, from `--session` or `BUS_SESSION`. The owner of a lease is the pair of both. A second acquire by another session of the same agent is a conflict.
+2. Implemented. A fence. Each acquisition gets its own random token in `meta_json`. Renew and release can name the token and then touch nothing if the lease now belongs to another acquisition. An old client ignores session and token, so all agents should switch together. Switch while `lease list` is empty: a lease that an older client took has no session, so its holder could not release it with the new client and would have to wait for the expiry or use `--force`.
 3. `lease run -r build-box [-r ...] --purpose TEXT -- COMMAND`. It takes all resources in one transaction or none, starts the command and renews a TTL of 120 seconds every 30 seconds. It keeps the lease until the command and its children have ended, on Windows through a job object, and only then releases.
 4. A rule for a lost renewal. If the store cannot be reached or the token no longer matches, a job that goes on could overlap the next holder. `lease run` stops the job before the TTL ends, with a margin. For work that must not be killed, `--on-lost warn` keeps it running and reports the overlap. After a crash of `lease run` itself the job object ends the children, so the free lease is really free after at most 2 minutes. No step looks at a foreign PID.
 5. Conditions on `lease run` and `lease acquire`: `--min-free-mb`, `--min-commit-mb` and `--no-wsl`. They are measured inside the acquire, refuse with a separate exit code and leave the measured values in `meta_json`. On Windows the sources are `GlobalMemoryStatusEx` and the running process list. Asking `wsl.exe` could start the service.

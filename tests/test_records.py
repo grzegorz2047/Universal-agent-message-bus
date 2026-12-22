@@ -362,6 +362,24 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(text.count("("), text.count(")"))
 
     # ------------------------------------------------------------ interfaces
+    def test_repeated_options_do_not_lose_ids(self):
+        send = ("send", "--act", "rev", "--topic", "views", "--body", "x", "--force")
+        self.send(findings=[f"P1 point {n}" for n in range(1, 7)])
+
+        def revision(n):
+            return next(f["closed"]["revision"] for f in self.s.finding("list", status="all")["findings"] if f["id"] == n)
+        for name, args in (("fixed", ("1.1", "1.2,1.3")), ("rejected", ("1.4", "1.5"))):
+            done = self.cli(*send, "--from", "ben", "--to", "ann", *(x for a in args for x in ("--" + name, a)))
+            self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.open(), ["1.6"])
+        self.assertEqual(self.open(status="rejected"), ["1.4", "1.5"])
+        for name, ids in (("accepted", ("1.1", "1.4")), ("reopened", ("1.2", "1.3"))):
+            args = (x for n in ids for x in ("--" + name, f"{n}@{revision(n)}"))
+            done = self.cli(*send, "--from", "ann", "--to", "ben", *args)
+            self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.open(), ["1.2", "1.3", "1.6"])
+        self.assertEqual(self.open(status="unchecked"), ["1.5"])
+
     def test_cli(self):
         path = self.file("p", "one")
         sent = self.cli("send", "--from", "ann", "--to", "ben", "--act", "ana", "--topic", "views", "--body", "v1",

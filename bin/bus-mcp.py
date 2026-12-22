@@ -248,6 +248,7 @@ TOOLS: list[dict[str, Any]] = [
                 "purpose": {"type": "string", "default": ""},
                 "ttl_s": {"type": "number", "default": 600.0},
                 "pid": {"type": "integer", "description": "Optional OS PID for automatic dead-process reaping."},
+                "token": {"type": "string", "description": "From acquire: renew or release exactly that acquisition."},
                 "force": {"type": "boolean", "default": False},
             },
             "required": ["action"],
@@ -372,10 +373,12 @@ RESOURCES: list[dict[str, Any]] = [
 class BusMCPServer:
     """Stateless-per-call JSON-RPC 2.0 MCP server backed by BusStore (SQLite WAL)."""
 
-    def __init__(self, bus_dir: Path, default_agent: str | None = None, peers: list[str] | None = None) -> None:
+    def __init__(self, bus_dir: Path, default_agent: str | None = None, peers: list[str] | None = None,
+                 session: str | None = None) -> None:
         self.store = store_mod.BusStore(bus_dir)
         self.store.ensure_initialized()
         self.default_agent = common.validate_agent_name(default_agent) if default_agent else None
+        self.session = common.resolve_session(session)
         self.peers = [common.validate_agent_name(p) for p in (peers or []) if p.strip()]
 
     def _resolve_agent(self, explicit: str | None) -> str | None:
@@ -600,6 +603,8 @@ class BusMCPServer:
                         purpose=str(args.get("purpose", "")),
                         ttl_s=float(args.get("ttl_s", 600.0)),
                         pid=args.get("pid"),
+                        session=self.session,
+                        token=args.get("token"),
                     )
                     return json.dumps(lease, ensure_ascii=False, indent=2), False
                 if action == "release":
@@ -607,6 +612,8 @@ class BusMCPServer:
                         resource=str(resource),
                         owner=owner,
                         force=bool(args.get("force", False)),
+                        session=self.session,
+                        token=args.get("token"),
                     )
                     return json.dumps({"released": released, "resource": resource}, ensure_ascii=False), False
                 return f"error: unknown lease action {action!r}", True
@@ -663,6 +670,8 @@ class BusMCPServer:
 
         except store_mod.LeaseConflictError as exc:
             return json.dumps({"error": "lease_conflict", "message": str(exc), "holder": exc.holder}, ensure_ascii=False), True
+        except store_mod.LeaseLostError as exc:
+            return json.dumps({"error": "lease_lost", "message": str(exc)}, ensure_ascii=False), True
         except store_mod.VersionConflictError as exc:
             return json.dumps({"error": "version_conflict", "message": str(exc), "current_version": exc.current_version}, ensure_ascii=False), True
         except store_mod.TurnCapExceededError as exc:
@@ -773,12 +782,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dir", dest="bus_dir", default=None, help="Bus directory (default: $AGENT_BUS_DIR or ./.agent-bus)")
     parser.add_argument("--agent", default=None, help="Default agent identity bound to this MCP session (default: $BUS_FROM)")
     parser.add_argument("--peers", default=None, help="Comma-separated known peer roster (default: $BUS_PEERS)")
+    parser.add_argument("--session", default=None, help="Session id for leases (default: $BUS_SESSION or the id set by the host)")
     args = parser.parse_args(argv)
 
     bus_dir = common.resolve_bus_dir(args.bus_dir)
     peers_raw = args.peers if args.peers is not None else os.environ.get("BUS_PEERS", "")
     peers = [p.strip() for p in peers_raw.split(",") if p.strip()]
-    server = BusMCPServer(bus_dir=bus_dir, default_agent=args.agent, peers=peers)
+    server = BusMCPServer(bus_dir=bus_dir, default_agent=args.agent, peers=peers, session=args.session)
     return server.serve_stdio()
 
 
