@@ -152,6 +152,11 @@ TOOLS: list[dict[str, Any]] = [
                 "agent": {"type": "string"},
                 "since": {"type": "integer"},
                 "to_me_only": {"type": "boolean", "default": True},
+                "watch": {"type": "boolean", "default": False, "description":
+                          "Go on after the last message this session got with the same filter. since is then only the start of a new watch, without it a new one starts at the newest message."},
+                "topics": {"type": "array", "items": {"type": "string"}, "description":
+                           "Only these topics and what was answered to them, also under another topic."},
+                "not_topics": {"type": "array", "items": {"type": "string"}, "description": "Everything that topics would leave out."},
                 "batch_ms": {"type": "integer", "minimum": 0, "default": 0},
                 "on_lease_free": {"type": "string", "description": "Also wake up if this resource lease becomes free."},
                 "timeout": {"type": "number", "default": 60.0},
@@ -417,7 +422,23 @@ class BusMCPServer:
             return ("\n" + "=" * 72 + "\n").join(codec.format_markdown_message(m).rstrip() for m in msgs)
         return codec.format_sexp_messages(msgs)
 
-    def call_tool(self, name: str, args: dict[str, Any]) -> tuple[str, bool]:
+    def _format_wait(self, res: dict[str, Any], args: dict[str, Any]) -> str:
+        fmt = args.get("format", "sexp")
+        if fmt == "json":
+            return json.dumps(res, ensure_ascii=False, indent=2)
+        if not res["woke"]:
+            return f"(wait :woke false :reason {res['reason']})"
+        if res["reason"] == "lease_free":
+            return f"(wait :woke true :reason lease_free :resource {res['resource']})"
+        if fmt == "hybrid":
+            return hybrid.render(self.store, res["messages"])
+        if fmt in ("symbolic", "adaptive"):
+            return grammar.render(self.store, res["messages"], adaptive=fmt == "adaptive",
+                                  known_version=args.get("known_version"))
+        return self._format_messages(res["messages"], fmt)
+
+    def call_tool(self, name: str, args: dict[str, Any], delivered: list[dict[str, Any]] | None = None) -> tuple[str, bool]:
+        """Run one tool. Watches to confirm once the response is written are added to delivered."""
         try:
             if name == "bus_grammar":
                 action = str(args["action"])
@@ -527,7 +548,7 @@ class BusMCPServer:
 
             if name == "bus_wait":
                 agent = self._resolve_agent(args.get("agent"))
-                hybrid.check_cursor(args.get("format"), args.get("update_cursor"))
+                hybrid.check_cursor(args.get("format"), args.get("update_cursor") or args.get("watch"))
                 res = self.store.wait(
                     agent=agent,
                     since=args.get("since"),
@@ -537,20 +558,15 @@ class BusMCPServer:
                     timeout=float(args.get("timeout", 60.0)),
                     limit=int(args.get("limit", 0)),
                     update_cursor=bool(args.get("update_cursor", False)),
+                    topics=args.get("topics") or (),
+                    not_topics=args.get("not_topics") or (),
+                    watch=bool(args.get("watch", False)),
+                    session=self.session,
                 )
-                fmt = args.get("format", "sexp")
-                if fmt == "json":
-                    return json.dumps(res, ensure_ascii=False, indent=2), False
-                if not res["woke"]:
-                    return f"(wait :woke false :reason {res['reason']})", False
-                if res["reason"] == "lease_free":
-                    return f"(wait :woke true :reason lease_free :resource {res['resource']})", False
-                if fmt == "hybrid":
-                    return hybrid.render(self.store, res["messages"]), False
-                if fmt in ("symbolic", "adaptive"):
-                    return grammar.render(self.store, res["messages"], adaptive=fmt == "adaptive",
-                                          known_version=args.get("known_version")), False
-                return self._format_messages(res["messages"], fmt), False
+                text = self._format_wait(res, args)
+                if "watch" in res and delivered is not None:
+                    delivered.append(res["watch"])  # Not before the text exists.
+                return text, False
 
             if name == "bus_knowledge":
                 if "agent" in args or "from" in args or "redact" in args:
@@ -702,7 +718,7 @@ class BusMCPServer:
             return codec.format_sexp_messages(msgs), "text/plain"
         raise KeyError(f"unknown resource URI: {uri}")
 
-    def handle_request(self, req: dict[str, Any]) -> dict[str, Any] | None:
+    def handle_request(self, req: dict[str, Any], delivered: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
         method = req.get("method")
         req_id = req.get("id")
         params = req.get("params") or {}
@@ -737,7 +753,9 @@ class BusMCPServer:
         if method == "tools/call":
             tool_name = params.get("name", "")
             tool_args = params.get("arguments") or {}
-            text, is_error = self.call_tool(tool_name, tool_args)
+            text, is_error = self.call_tool(tool_name, tool_args, delivered)
+            if is_error and delivered:
+                delivered.clear()  # An error reply delivers no messages.
             return ok({"content": [{"type": "text", "text": text}], "isError": is_error})
 
         if method == "resources/list":
@@ -766,10 +784,16 @@ class BusMCPServer:
                 sys.stdout.flush()
                 continue
 
-            resp = self.handle_request(req)
+            delivered: list[dict[str, Any]] = []
+            resp = self.handle_request(req, delivered)
             if resp is not None:
                 sys.stdout.write(json.dumps(resp, separators=(",", ":"), ensure_ascii=False) + "\n")
                 sys.stdout.flush()
+                for watch in delivered:
+                    try:
+                        self.store.confirm_watch(watch)
+                    except Exception as exc:  # The response is out. The next wait repeats its messages.
+                        print(f"bus-mcp: watch not confirmed: {exc}", file=sys.stderr, flush=True)
         return 0
 
 

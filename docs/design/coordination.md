@@ -1,6 +1,6 @@
 # Threads, waiting, leases and consents
 
-Status: proposal, except for points 1 and 2 of the leases, which are implemented. The numbers come from a read-only look at a store used by three agents from 2026-12-16 to 2026-12-22, 1454 messages without the imported history.
+Status: proposal, except for points 1 and 2 of the leases and point 2 of waiting, which are implemented. The numbers come from a read-only look at a store used by three agents from 2026-12-16 to 2026-12-22, 1454 messages without the imported history.
 
 Recommended order: a session identity, leases that use it, waiting, threads, consents. Two sessions of one agent already work at the same time, and today a lease does not separate them. Waiting removes most idle work, but it needs the session identity too.
 
@@ -39,10 +39,10 @@ A simulated check every 6 minutes would have found nothing in 55 to 63 percent o
 
 Recommendation:
 
-1. Each agent runs `bus.py wait --agent NAME --to-me-only --since LAST --timeout 3600` as a background command of its host. The host resumes the agent when the command ends. An agent that keeps its own `LAST` does not need the shared cursor. The model is not called on a timeout, the host starts the next wait.
-2. Add a cursor per session and `--topic` (repeatable) and `--not-topic` to `wait`, both without cursor updates. The session that handles one topic waits for that topic, the main session for the rest. This is a few lines, because `read` already filters by topic.
-3. Set the two old cursors once to the current head, after each agent confirms that it has read its messages.
-4. Turn `bin/bus-wait.sh` into a call of `bus.py wait`, and delete or fix the wrapper next to the store.
+1. Each agent runs `bus.py wait --agent NAME --to-me-only --watch --timeout 3600` as a background command of its host. The host resumes the agent when the command ends. The model is not called on a timeout, the host starts the next wait.
+2. Implemented as `wait --watch` with `--topic` and `--not-topic`. A position per session and filter, apart from the cursors. The session that handles one topic waits for that topic, the main session for the rest. The filter looks at the trace and not only at the name: 224 replies changed the topic, and all 224 have the topic of their parent earlier in the trace.
+3. Set the two old cursors once to the current head, after each agent confirms that it has read its messages. Watches do not need this, `read` and the unread count of `status` do.
+4. Fix the wrapper next to the store or replace it by the command above. `bin/bus-wait.sh` stays as it is, it serves v1 folders.
 
 A notification service or a file watcher would save at most 2 seconds of delay and add a process that can die. I advise against it.
 

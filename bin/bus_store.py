@@ -19,6 +19,7 @@ import datetime
 import hashlib
 import importlib.util
 import json
+import math
 import logging
 import os
 import random
@@ -27,7 +28,7 @@ import sqlite3
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 import bus_codec as codec
 import bus_common as common
@@ -337,6 +338,16 @@ class BusStore:
             """,
             "CREATE INDEX IF NOT EXISTS idx_messages_parent ON messages(in_reply_to,seq) WHERE in_reply_to IS NOT NULL",
             """
+            CREATE TABLE IF NOT EXISTS watches (
+                agent TEXT NOT NULL,
+                session TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (agent, session, scope)
+            )
+            """,
+            """
             CREATE TABLE IF NOT EXISTS cursors (
                 agent TEXT PRIMARY KEY,
                 last_seq INTEGER NOT NULL DEFAULT 0,
@@ -463,7 +474,7 @@ class BusStore:
         if self.db_path.is_file():
             with self._read_conn() as conn:
                 required = {"reply_cancellations", "reply_closures", "env_spans", "env_variants", "v1_imports",
-                            "knowledge_events", "record_events"}
+                            "knowledge_events", "record_events", "watches"}
                 tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
                 if required.issubset(row[0] for row in tables):
                     self._ready = True
@@ -1088,6 +1099,8 @@ class BusStore:
         limit: int = 0,
         update_cursor: bool = False,
         page: bool = False,
+        topics: Iterable[str] = (),
+        not_topics: Iterable[str] = (),
     ) -> list[dict[str, Any]]:
         """Read one snapshot. Cursor-consuming reads always take the oldest page."""
         self.ensure_initialized()
@@ -1099,6 +1112,7 @@ class BusStore:
         if pending_only and not clean_agent:
             raise ValueError("pending_only requires an agent")
         filtered = read_all or since is not None or topic or trace_id or act or needs_reply_only or pending_only
+        filtered = filtered or topics or not_topics
         consume = update_cursor and not filtered
         with self._read_conn() as conn:
             conn.execute("BEGIN")
@@ -1122,6 +1136,13 @@ class BusStore:
             if topic:
                 clauses.append("topic = ?")
                 params.append(normalize_topic(topic))
+            for names, negate in ((topics, ""), (not_topics, "NOT ")):
+                if names:
+                    # A reply may change the topic, so the topics up to here in its trace count.
+                    # Later messages do not: a message must never move from one filter to the other.
+                    clauses.append(f"{negate}EXISTS (SELECT 1 FROM messages p WHERE p.trace_id = messages.trace_id "
+                                   f"AND p.seq <= messages.seq AND p.topic IN ({','.join('?' * len(names))}))")
+                    params.extend(names)
             if trace_id:
                 clauses.append("trace_id = ?")
                 params.append(trace_id.strip())
@@ -1238,6 +1259,24 @@ class BusStore:
                 conn.execute("UPDATE cursors SET status='idle', wait_id=NULL, updated_at=? "
                              "WHERE agent=? AND wait_id=?", (now_iso(), agent, token))
 
+    def _open_watch(self, agent: str, session: str, scope: str, since: int | None) -> tuple[int, bool]:
+        """Position of this watch and if it is new. A new one starts at since, or at the newest message."""
+        with self._write_tx() as conn:
+            row = conn.execute("SELECT seq FROM watches WHERE agent=? AND session=? AND scope=?",
+                               (agent, session, scope)).fetchone()
+            if row:
+                return row[0], False
+            head = conn.execute("SELECT COALESCE(MAX(seq),0) FROM messages").fetchone()[0]
+            seq = head if since is None else max(0, min(since, head))
+            conn.execute("INSERT INTO watches VALUES (?,?,?,?,?)", (agent, session, scope, seq, now_iso()))
+            return seq, True
+
+    def confirm_watch(self, watch: dict[str, Any]) -> None:
+        """Move a watch on, once its messages are delivered. Without this the next wait repeats them."""
+        with self._write_tx() as conn:
+            conn.execute("UPDATE watches SET seq=MAX(seq,?), updated_at=? WHERE agent=? AND session=? AND scope=?",
+                         (watch["seq"], now_iso(), watch["agent"], watch["session"], watch["scope"]))
+
     def wait(
         self,
         *,
@@ -1252,34 +1291,71 @@ class BusStore:
         parent_pid: int | None = None,
         limit: int = 0,
         batch_ms: int = 0,
+        topics: Iterable[str] = (),
+        not_topics: Iterable[str] = (),
+        watch: bool = False,
+        session: str | None = None,
+        on_open: Callable[[int], None] | None = None,
     ) -> dict[str, Any]:
-        """Low-latency adaptive SQLite watcher (wakes on new peer messages or resource lease release)."""
+        """Low-latency adaptive SQLite watcher (wakes on new peer messages or resource lease release).
+
+        A watch keeps its own position per agent, session and filter, apart from the cursors of
+        the agent. The caller confirms the returned "watch" after it has delivered the messages.
+        Two waits on one position may both deliver a message, but none is left out.
+        on_open gets the position of a new watch before the wait starts.
+        """
         self.ensure_initialized()
         clean_agent = common.validate_agent_name(agent, "agent") if agent else None
         if update_cursor and not clean_agent:
             raise ValueError("update_cursor=True requires agent")
         if type(batch_ms) is not int or batch_ms < 0:
             raise ValueError("batch_ms must be a nonnegative integer")
+        if isinstance(topics, str) or isinstance(not_topics, str):
+            raise ValueError("topics and not_topics are lists")
+        topics, not_topics = (sorted({normalize_topic(t) for t in names}) for names in (topics, not_topics))
+        if topics and not_topics:
+            raise ValueError("use topics or not_topics, not both")
+        if update_cursor and (topics or not_topics):
+            raise ValueError("a filtered wait cannot update the cursor, it would hide the messages left out")
+        if type(limit) is not int or limit < 0:
+            raise ValueError("limit must be a nonnegative integer")
+        if since is not None and type(since) is not int:
+            raise ValueError("since must be an integer")
+        if not all(math.isfinite(v) for v in (timeout, min_interval, max_interval)):
+            raise ValueError("timeout and intervals must be finite numbers")
+        if on_lease_free:
+            normalize_topic(on_lease_free)
+        deadline = time.monotonic() + max(timeout, 0.0)
+        sleep_s = max(0.05, min(min_interval, max_interval))
+        cap_s = max(sleep_s, max_interval)
+
+        # Everything is checked by now: a refused call must not fix where a watch starts.
+        position = None
+        if watch:
+            if not clean_agent:
+                raise ValueError("a watch requires agent")
+            if update_cursor:
+                raise ValueError("a watch has its own position, it does not update the cursor")
+            position = {"agent": clean_agent, "session": common.validate_session(session) if session else "",
+                        "scope": json.dumps({"to_me_only": bool(to_me_only), "topics": topics, "not_topics": not_topics},
+                                             sort_keys=True)}
+            since, new = self._open_watch(position["agent"], position["session"], position["scope"], since)
+            if new and on_open:
+                on_open(since)
         if not clean_agent and since is None:
             with self._read_conn() as conn:
                 since = conn.execute("SELECT COALESCE(MAX(seq),0) FROM messages").fetchone()[0]
 
-        deadline = time.monotonic() + max(timeout, 0.0)
-        sleep_s = max(0.05, min(min_interval, max_interval))
-        cap_s = max(sleep_s, max_interval)
+        def look(after: int | None, count: int) -> list[dict[str, Any]]:
+            return self.read(agent=clean_agent, since=after, page=True, limit=count, to_me_only=to_me_only,
+                             topics=topics, not_topics=not_topics)
 
         with self._waiting(clean_agent):
             while True:
                 if parent_pid is not None and not common.pid_alive(parent_pid):
                     return {"woke": False, "reason": "parent_exited", "messages": [], "lease_free": False}
 
-                msgs = self.read(
-                    agent=clean_agent,
-                    since=since, page=True, limit=limit,
-                    include_self=False,
-                    to_me_only=to_me_only,
-                    update_cursor=False,
-                )
+                msgs = look(since, limit)
                 if msgs:
                     # Opt-in collection window for non-urgent traffic. Never
                     # hold an open transaction while another writer posts.
@@ -1288,15 +1364,16 @@ class BusStore:
                         delay = min(batch_ms, (deadline - time.monotonic()) * 1000) / 1000
                         if delay > 0:
                             time.sleep(delay)
-                            msgs.extend(self.read(agent=clean_agent, since=msgs[-1]["seq"],
-                                                  to_me_only=to_me_only, page=True,
-                                                  limit=limit - len(msgs) if limit else 0))
+                            msgs.extend(look(msgs[-1]["seq"], limit - len(msgs) if limit else 0))
                     if update_cursor and since is None:
                         with self._write_tx() as conn:
                             column = "inbox_seq" if to_me_only else "last_seq"
                             conn.execute(f"UPDATE cursors SET {column}=MAX({column},?) WHERE agent=?",
                                          (msgs[-1]["seq"], clean_agent))
-                    return {"woke": True, "reason": "messages", "messages": msgs, "lease_free": False}
+                    res = {"woke": True, "reason": "messages", "messages": msgs, "lease_free": False}
+                    if position:
+                        res["watch"] = {**position, "seq": msgs[-1]["seq"]}
+                    return res
 
                 if on_lease_free:
                     active = self.get_lease(on_lease_free)

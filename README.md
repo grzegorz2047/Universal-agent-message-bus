@@ -96,6 +96,7 @@ Universal-agent-message-bus/
     ├── test_records.py             # Versions in force, file checks, finding states, atomic sends and upgrades
     ├── test_hybrid.py              # Source recovery, cards, validation, CLI and MCP
     ├── test_trio.py                # Multiple responders, recovery, compact rows and sequence slots
+    ├── test_watch.py               # Waiting with an own position per session and topic filter
     ├── test_session.py             # Recovery, independent cursors, concurrent learning and pages
     └── test_symbolic.py            # Term validation, induction, feedback, CLI, MCP and pagination
 ```
@@ -175,6 +176,9 @@ python bin/bus.py read --dir ./.agent-bus --agent codex --to-me-only --limit 20 
 # Atomic resource lease (fails with exit code 3 if held by another active agent)
 python bin/bus.py lease acquire --dir ./.agent-bus -r gpu-bench --owner claude --purpose run-42 --ttl 1800 --pid $$
 python bin/bus.py wait --dir ./.agent-bus --agent codex --on-lease-free gpu-bench --timeout 600
+
+# Wait for messages that this session has not got yet, on one topic (see "Watches" in PROTOCOL.md)
+python bin/bus.py wait --dir ./.agent-bus --agent codex --to-me-only --watch --topic page-views --timeout 3600
 python bin/bus.py lease release --dir ./.agent-bus -r gpu-bench --owner claude
 
 # Shared versioned Blackboard
