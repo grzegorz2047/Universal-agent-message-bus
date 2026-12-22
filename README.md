@@ -40,7 +40,7 @@ Agents can use the Model Context Protocol (MCP) over standard input and output o
 | --- | --- |
 | Order concurrent messages | SQLite WAL, a transaction per send and a database-assigned sequence number |
 | Find and follow work | Independent inbox and feed cursors, persistent open questions, adaptive polling and full-text search when SQLite includes FTS5 |
-| Coordinate access to a shared machine | Time-limited leases with optional process checks |
+| Coordinate access to a shared machine | Time-limited leases per agent session, with a token per acquisition and optional process checks |
 | Track an observation and its implications | Optional [knowledge ledger](KNOWLEDGE.md) with scoped claims, citations, review, conflicts and revision deltas |
 | See which file version is in force and which review findings are open | [Artifact and finding records](PROTOCOL.md#current-artifacts-and-review-findings) with history, written together with a message |
 | Store large logs once | Content-addressed blobs referenced by `@blob:<id>` |
@@ -92,6 +92,7 @@ Universal-agent-message-bus/
     ├── test_bus.py                 # v1 compatibility test suite
     ├── test_bus_v2.py              # v2 SQLite WAL, guardrails, leases, blackboard, blobs, MCP & migration tests
     ├── test_knowledge.py           # Concurrent writes, provenance, rechecks, CLI and MCP
+    ├── test_leases.py              # Sessions of one agent, tokens, older clients and launch scripts
     ├── test_records.py             # Versions in force, file checks, finding states, atomic sends and upgrades
     ├── test_hybrid.py              # Source recovery, cards, validation, CLI and MCP
     ├── test_trio.py                # Multiple responders, recovery, compact rows and sequence slots

@@ -140,10 +140,10 @@ def cmd_send(args: argparse.Namespace) -> int:
             artifacts=args.artifact,
             findings=args.finding,
             expect=args.expect,
-            fixed=_split_csv(args.fixed),
-            rejected=_split_csv(args.rejected),
-            accepted=_split_csv(args.accepted),
-            reopened=_split_csv(args.reopened),
+            fixed=_split_csv(",".join(args.fixed or [])),
+            rejected=_split_csv(",".join(args.rejected or [])),
+            accepted=_split_csv(",".join(args.accepted or [])),
+            reopened=_split_csv(",".join(args.reopened or [])),
             refs=_split_csv(args.refs),
             verdict=args.verdict,
             confidence=args.confidence,
@@ -317,6 +317,7 @@ def cmd_lease(args: argparse.Namespace) -> int:
     store = store_mod.BusStore(bus_dir)
     owner = args.owner or os.environ.get("BUS_FROM", "").strip() or None
     try:
+        session = common.resolve_session(args.session)
         if args.action == "list":
             print(json.dumps(store.list_leases(), indent=2, ensure_ascii=False))
             return 0
@@ -336,15 +337,21 @@ def cmd_lease(args: argparse.Namespace) -> int:
                 purpose=args.purpose or "",
                 ttl_s=args.ttl,
                 pid=args.pid,
+                session=session,
+                token=args.token,
             )
             print(json.dumps(lease, indent=2, ensure_ascii=False))
             return 0
         if args.action == "release":
-            released = store.release_lease(resource=args.resource, owner=owner, force=args.force)
+            released = store.release_lease(resource=args.resource, owner=owner, force=args.force,
+                                           session=session, token=args.token)
             print(json.dumps({"released": released, "resource": args.resource}))
             return 0
     except store_mod.LeaseConflictError as exc:
         print(json.dumps({"error": "lease_conflict", "message": str(exc), "holder": exc.holder}), file=sys.stderr)
+        return 3
+    except store_mod.LeaseLostError as exc:
+        print(json.dumps({"error": "lease_lost", "message": str(exc)}), file=sys.stderr)
         return 3
     except ValueError as exc:
         print(f"bus lease: {exc}", file=sys.stderr)
@@ -520,11 +527,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Revision of that artifact name you have seen, 0 for a new one. Needed to replace another agent's version")
     sp.add_argument("--finding", action="append", metavar="'P0..P3 TEXT'",
                     help="Record one review finding, its id is SEQ.N (repeatable)")
-    sp.add_argument("--fixed", help="Comma-separated finding ids that this message closes as fixed")
-    sp.add_argument("--rejected", help="Comma-separated finding ids that this message rejects, with the reason in the body")
-    sp.add_argument("--accepted", metavar="ID@REVISION,...",
+    sp.add_argument("--fixed", action="append", help="Comma-separated finding ids that this message closes as fixed (repeatable, like the next three)")
+    sp.add_argument("--rejected", action="append", help="Comma-separated finding ids that this message rejects, with the reason in the body")
+    sp.add_argument("--accepted", action="append", metavar="ID@REVISION,...",
                     help="Closures that you, the reviewer, confirm, as listed by status and finding list --status unchecked")
-    sp.add_argument("--reopened", metavar="ID@REVISION,...",
+    sp.add_argument("--reopened", action="append", metavar="ID@REVISION,...",
                     help="Closures that do not hold, with the reason in the body")
     sp.add_argument("--needs-reply", default="false")
     sp.add_argument("--refs", default="")
@@ -672,7 +679,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--purpose", default="")
     sp.add_argument("--ttl", type=float, default=600.0)
     sp.add_argument("--pid", type=int, default=None)
-    sp.add_argument("--force", action="store_true")
+    sp.add_argument("--session", help="Which session of the owner is asking (default: BUS_SESSION or the id set by the host)")
+    sp.add_argument("--token", help="Token printed by acquire: renew or release exactly that acquisition")
+    sp.add_argument("--force", action="store_true", help="release: also a lease of somebody else")
     sp.set_defaults(func=cmd_lease)
 
     # state

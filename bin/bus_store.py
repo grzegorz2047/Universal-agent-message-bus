@@ -99,6 +99,10 @@ class LeaseConflictError(BusError):
         self.holder = holder
 
 
+class LeaseLostError(BusError):
+    """Raised when a renewal names an acquisition that no longer exists."""
+
+
 class VersionConflictError(BusError):
     """Raised on optimistic concurrency mismatch in the Blackboard state store."""
 
@@ -1323,18 +1327,51 @@ class BusStore:
 
     @staticmethod
     def _row_to_lease(row: sqlite3.Row, now_ep: float | None = None) -> dict[str, Any]:
+        """Never contains the token. Only the acquirer learns it, from acquire_lease."""
         now_val = time.time() if now_ep is None else now_ep
+        meta = json.loads(row["meta_json"])
+        meta.pop("token", None)
         return {
             "resource": row["resource"],
             "owner": row["owner"],
+            "session": meta.pop("session", None),
             "purpose": row["purpose"],
             "pid": row["pid"],
             "acquired_at": row["acquired_at"],
             "renewed_at": row["renewed_at"],
             "expires_at": float(row["expires_at"]),
             "ttl_remaining_s": max(0.0, round(float(row["expires_at"]) - now_val, 2)),
-            "meta": json.loads(row["meta_json"]),
+            "meta": meta,
         }
+
+    def _check_holder(self, row: sqlite3.Row, owner: str | None, session: str | None, token: str | None) -> None:
+        """A lease belongs to one session of one agent. Its token stands for this very acquisition.
+
+        session and token live in meta_json. Older clients keep them on a renewal, but do not check them.
+        """
+        meta = json.loads(row["meta_json"])
+        if token is not None:
+            if owner is None:
+                raise ValueError("name the owner together with the token")
+            if token == meta.get("token") and owner == row["owner"]:
+                return
+            reason = "the token belongs to another acquisition"
+        elif owner == row["owner"] and session == meta.get("session"):
+            return
+        elif owner is None and session is None and meta.get("session") is None:
+            return  # As before sessions: release without an owner.
+        elif owner is None:
+            reason = "name the owner"
+        elif owner == row["owner"]:
+            reason = "another session of the same agent"
+        else:
+            reason = "another agent"
+        holder = self._row_to_lease(row)
+        raise LeaseConflictError(
+            f"resource '{holder['resource']}' is leased by '{holder['owner']}' session {holder['session'] or 'unknown'}: "
+            f"{reason} (purpose={holder['purpose']!r}, ttl={holder['ttl_remaining_s']}s)",
+            holder=holder,
+        )
 
     def acquire_lease(
         self,
@@ -1345,26 +1382,34 @@ class BusStore:
         ttl_s: float = 600.0,
         pid: int | None = None,
         meta: dict[str, Any] | None = None,
+        session: str | None = None,
+        token: str | None = None,
     ) -> dict[str, Any]:
-        """Atomically acquire or renew an exclusive resource lease (reaps expired/dead-PID holders)."""
+        """Atomically acquire an exclusive lease, or renew the caller's own (reaps expired/dead-PID holders).
+
+        With a token this only ever renews that acquisition. If the lease was lost in the
+        meantime, taking it again would hide that somebody else may have used the resource.
+        """
         self.ensure_initialized()
         clean_res = normalize_topic(resource)
         clean_owner = common.validate_agent_name(owner, "owner")
+        session = common.validate_session(session) if session is not None else None
+        if meta and not meta.keys().isdisjoint(("session", "token")):
+            raise ValueError("the lease metadata keys 'session' and 'token' are reserved")
         ttl = max(1.0, float(ttl_s))
-        now_ep = time.time()
-        ts = now_iso()
 
         with self._write_tx() as conn:
             reaped = self._reap_stale_leases(conn)
+            # Only now: waiting for another writer must not use up the lease.
+            now_ep = time.time()
+            ts = now_iso()
             existing = conn.execute("SELECT * FROM leases WHERE resource = ?", (clean_res,)).fetchone()
+            if not existing and token is not None:
+                raise LeaseLostError(f"lease on '{clean_res}' was lost: it expired or was released")
             if existing:
-                if existing["owner"] != clean_owner:
-                    holder = self._row_to_lease(existing, now_ep)
-                    raise LeaseConflictError(
-                        f"resource '{clean_res}' is leased by '{holder['owner']}' "
-                        f"(purpose={holder['purpose']!r}, ttl={holder['ttl_remaining_s']}s)",
-                        holder=holder,
-                    )
+                self._check_holder(existing, clean_owner, session, token)
+                kept = json.loads(existing["meta_json"])
+                fence = {k: kept[k] for k in ("session", "token") if k in kept}
                 conn.execute(
                     """
                     UPDATE leases SET purpose = ?, pid = ?, expires_at = ?, renewed_at = ?, meta_json = ?
@@ -1375,11 +1420,14 @@ class BusStore:
                         pid if pid is not None else existing["pid"],
                         now_ep + ttl,
                         ts,
-                        json.dumps(meta if meta is not None else json.loads(existing["meta_json"]), ensure_ascii=False),
+                        json.dumps({**(kept if meta is None else meta), **fence}, ensure_ascii=False),
                         clean_res,
                     ),
                 )
             else:
+                fence = {"token": uuid.uuid4().hex}
+                if session is not None:
+                    fence["session"] = session
                 conn.execute(
                     """
                     INSERT INTO leases(resource, owner, purpose, pid, acquired_at, expires_at, renewed_at, meta_json)
@@ -1393,28 +1441,32 @@ class BusStore:
                         ts,
                         now_ep + ttl,
                         ts,
-                        json.dumps(meta or {}, ensure_ascii=False),
+                        json.dumps({**(meta or {}), **fence}, ensure_ascii=False),
                     ),
                 )
             row = conn.execute("SELECT * FROM leases WHERE resource = ?", (clean_res,)).fetchone()
             lease = self._row_to_lease(row, now_ep)
             lease["reaped"] = reaped
+            lease["renewed"] = existing is not None
+            if "token" in fence:
+                lease["token"] = fence["token"]
             return lease
 
-    def release_lease(self, *, resource: str, owner: str | None = None, force: bool = False) -> bool:
+    def release_lease(self, *, resource: str, owner: str | None = None, force: bool = False,
+                      session: str | None = None, token: str | None = None) -> bool:
         self.ensure_initialized()
         clean_res = normalize_topic(resource)
         clean_owner = common.validate_agent_name(owner, "owner") if owner else None
+        session = common.validate_session(session) if session is not None else None
+        if force and token is not None:
+            raise ValueError("force ignores who holds the lease, a token asks for one acquisition: use one of them")
         with self._write_tx() as conn:
             self._reap_stale_leases(conn)
             existing = conn.execute("SELECT * FROM leases WHERE resource = ?", (clean_res,)).fetchone()
             if not existing:
                 return False
-            if clean_owner and existing["owner"] != clean_owner and not force:
-                raise LeaseConflictError(
-                    f"cannot release '{clean_res}': owned by '{existing['owner']}', not '{clean_owner}'",
-                    holder=self._row_to_lease(existing),
-                )
+            if not force:
+                self._check_holder(existing, clean_owner, session, token)
             conn.execute("DELETE FROM leases WHERE resource = ?", (clean_res,))
             return True
 

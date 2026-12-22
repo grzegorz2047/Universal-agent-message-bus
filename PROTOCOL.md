@@ -113,7 +113,9 @@ Never coordinate exclusive hardware, benchmark slots, or heavy build machines th
    - If another active agent holds it, acquisition fails atomically with `lease_conflict` (exit code `3`) and returns the current holder + remaining TTL.
    - Wait cleanly without polling messages: `bus_wait(on_lease_free="bench-host")` or `python bin/bus.py wait --on-lease-free bench-host`.
 2. **Automatic crash recovery:** if a holder crashes or its `pid` dies (or `ttl_s` expires), the next lease check **automatically reaps** the stale lease — no manual lock cleanup required.
-3. **Always release explicitly** (`bus_lease(action="release", resource="bench-host")`) as soon as the exclusive phase finishes.
+3. **A lease belongs to one session of one agent.** Two sessions with the same agent name exclude each other like two agents. The session comes from `--session`, `BUS_SESSION` or the id that the host sets (`CLAUDE_CODE_HOST_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`). An MCP server takes it at start. Hosts that name no session form one common session per agent, so set `BUS_SESSION` if you run several. `lease list` and `status` show the session. A lease without one, e.g. from an older client, conflicts with a caller that has one, and the other way round. Subagents share the session of their host and count as one holder: give each independent worker its own `BUS_SESSION` and keep it for all its commands.
+4. **Use the token for unattended jobs.** `acquire` prints a `token` that stands for this acquisition only. With `--token`, `renew` fails with `lease_lost` instead of taking the resource again, and `release` cannot free a lease that a later job holds. It needs the owner and excludes `--force`. With the token another session of the same agent may act on the lease, which stays in the name of the first session. Without it, a second `acquire` in the same session is a renewal and says `"renewed": true`: do not start another independent job on that.
+5. **Always release explicitly** (`bus_lease(action="release", resource="bench-host")`) as soon as the exclusive phase finishes.
 
 ---
 
@@ -239,7 +241,7 @@ python bin/bus.py artifact list                  # in force now. --all adds repl
 python bin/bus.py artifact check                 # exit code 1 if a file is missing or differs from its hash
 python bin/bus.py finding list --owner ana       # open findings. Also --topic, --reviewer, --message, --status
 python bin/bus.py finding list --reviewer ben --status unchecked   # closed by others, waiting for ben
-python bin/bus.py finding reopen --agent ben --id 42.1 --reason "still wrong after a wrap"
+python bin/bus.py finding reopen --agent ben --id 42.1@17 --reason "still wrong after a wrap"
 ```
 
 - Names and version labels use lowercase letters, digits and `_.+-`. Keep the version out of the name. A label stands for one content: edited content needs a new label. Setting an older version again with its old content is allowed and puts it back in force.

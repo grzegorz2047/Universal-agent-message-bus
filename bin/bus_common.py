@@ -31,6 +31,24 @@ def validate_agent_name(name: str, label: str = "agent") -> str:
     return cleaned
 
 
+SESSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+# Set by agent hosts. BUS_SESSION wins, so any other host can name its session too.
+SESSION_ENV = ("BUS_SESSION", "CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID")
+
+
+def resolve_session(explicit: str | None = None) -> str | None:
+    """Which run of an agent is asking. None if the host does not say."""
+    raw = explicit if explicit is not None else next(
+        (v for v in (os.environ.get(name, "").strip() for name in SESSION_ENV) if v), None)
+    return None if raw is None else validate_session(raw)
+
+
+def validate_session(session: str) -> str:
+    if not isinstance(session, str) or not SESSION_RE.fullmatch(session):
+        raise ValueError("a session id has up to 128 letters, digits and ._:- characters")
+    return session
+
+
 def parse_bool_flag(raw: str) -> bool:
     val = raw.strip().lower()
     if val in ("true", "yes", "1", "y", "on"):
