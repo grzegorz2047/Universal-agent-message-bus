@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -44,7 +45,7 @@ class LeaseTests(unittest.TestCase):
 
     def expire(self):
         with self.s._write_tx() as conn:
-            conn.execute("UPDATE leases SET expires_at=0")
+            conn.execute("UPDATE leases SET expires_at=0, meta_json=meta_json || ' '")  # past the guard
 
     def cli(self, *args, **env):
         return subprocess.run([sys.executable, "-I", "-B", str(BIN / "bus.py"), "lease", "--dir", str(self.path), *args],
@@ -182,13 +183,51 @@ class LeaseTests(unittest.TestCase):
         self.assertEqual((renewed["renewed"], renewed["meta"]), (True, {"note": 1}))
         renewed = self.take(meta={"note": 2})
         self.assertEqual((renewed["session"], renewed["meta"]), (None, {"note": 2}))
-        for key in ("session", "token"):
+        for key in ("session", "token", "guard"):
             with self.subTest(key), self.assertRaisesRegex(ValueError, "reserved"):
                 self.take(meta={key: "a"})
             with self.subTest(key), self.assertRaisesRegex(ValueError, "reserved"):
                 self.take(resource="new", meta={key: "a"})
         self.assertNotIn("token", renewed)
         self.assertTrue(self.free())
+
+    def test_older_clients_cannot_take_over_a_lease(self):
+        """These are the statements of the client from before sessions, which checks only the owner."""
+        def old_client(sql, *args):
+            with self.s._write_tx() as conn:
+                return conn.execute(sql, args).rowcount
+
+        renew = "UPDATE leases SET purpose='old', expires_at=?, renewed_at='now', meta_json=? WHERE resource='box'"
+        delete = "DELETE FROM leases WHERE resource='box'"
+        row = "SELECT meta_json FROM leases WHERE resource='box'"
+        for renewals in range(3):  # The guard has to survive renewals by the holder.
+            self.take("a", purpose="job", meta={"n": renewals})
+            with self.s._read_conn() as conn:
+                meta = conn.execute(row).fetchone()[0]
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "newer bus program"):
+                old_client(delete)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "newer bus program"):
+                old_client(renew, time.time() + 60, json.dumps(json.loads(meta), ensure_ascii=False))
+        lease = self.s.get_lease("box")
+        self.assertEqual((lease["purpose"], lease["session"], lease["meta"]), ("job", "a", {"n": 2}))
+        self.assertTrue(self.free("a"))
+        # An expired lease and one with a pid stay open to the clean-up of every client.
+        self.take("a")
+        self.expire()
+        self.assertEqual(old_client(delete), 1)
+        self.take("a", pid=os.getpid())
+        self.assertEqual(old_client(delete), 1)
+        self.take("a")
+        self.assertTrue(self.s.release_lease(resource="box", force=True))
+
+    def test_the_guard_reaches_existing_stores(self):
+        with self.s._write_tx() as conn:
+            for name in ("lease_guard_delete", "lease_guard_update"):
+                conn.execute(f"DROP TRIGGER {name}")
+        self.s = BusStore(self.path)
+        self.take("a")
+        with self.assertRaises(sqlite3.IntegrityError), self.s._write_tx() as conn:
+            conn.execute("DELETE FROM leases")
 
     def test_one_of_many_sessions_wins(self):
         def submit(n):

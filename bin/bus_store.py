@@ -40,6 +40,28 @@ import bus_records as records
 
 SCHEMA_VERSION = 2
 
+# A client from before sessions releases or renews any lease of its agent name. It cannot be
+# changed any more, but the store can refuse the write. The current program counts "guard" up in
+# every write to a lease, and drops it before a delete. Expired leases and those with a pid may
+# still be reaped by everybody, or an old client could not even show the status.
+LEASE_GUARDS = (
+    """
+    CREATE TRIGGER IF NOT EXISTS lease_guard_delete BEFORE DELETE ON leases
+    WHEN instr(OLD.meta_json, '"guard": ') > 0 AND COALESCE(OLD.pid, 0) <= 0
+         AND OLD.expires_at > (julianday('now') - 2440587.5) * 86400.0 + 1.0
+    BEGIN
+        SELECT RAISE(ABORT, 'this lease was taken by a newer bus program: update this one to release it');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS lease_guard_update BEFORE UPDATE ON leases
+    WHEN instr(OLD.meta_json, '"guard": ') > 0 AND NEW.meta_json = OLD.meta_json
+    BEGIN
+        SELECT RAISE(ABORT, 'this lease was taken by a newer bus program: update this one to renew it');
+    END
+    """,
+)
+
 CANONICAL_ACTS = ("req", "rev", "ans", "ana", "prop", "stat", "fyi", "ack", "esc")
 VALID_VERDICTS = ("", "NONE", "ACCEPT", "REVISE", "BLOCKED", "GO", "NO_GO")
 VALID_DIALECTS = ("text", "sexp", "md", "symbolic", "hybrid")
@@ -427,6 +449,8 @@ class BusStore:
             for stmt in schema_stmts:
                 conn.execute(stmt)
             conn.execute(ledger.SCHEMA)
+            for stmt in LEASE_GUARDS:
+                conn.execute(stmt)
             for stmt in records.SCHEMA:
                 conn.execute(stmt)
 
@@ -474,9 +498,10 @@ class BusStore:
         if self.db_path.is_file():
             with self._read_conn() as conn:
                 required = {"reply_cancellations", "reply_closures", "env_spans", "env_variants", "v1_imports",
-                            "knowledge_events", "record_events", "watches"}
-                tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-                if required.issubset(row[0] for row in tables):
+                            "knowledge_events", "record_events", "watches",
+                            "lease_guard_delete", "lease_guard_update"}
+                names = conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger')")
+                if required.issubset(row[0] for row in names):
                     self._ready = True
                     return
         self.init()
@@ -1439,6 +1464,11 @@ class BusStore:
     # ------------------------------------------------------------------
     # Atomic Resource Leases (with TTL + Dead-PID Auto-Reaping)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _delete_lease(conn: sqlite3.Connection, resource: str) -> None:
+        conn.execute("UPDATE leases SET meta_json='{}' WHERE resource = ?", (resource,))  # see LEASE_GUARDS
+        conn.execute("DELETE FROM leases WHERE resource = ?", (resource,))
+
     def _reap_stale_leases(self, conn: sqlite3.Connection) -> list[str]:
         now_ep = time.time()
         rows = conn.execute("SELECT resource, pid, expires_at FROM leases").fetchall()
@@ -1447,7 +1477,7 @@ class BusStore:
             expired = float(r["expires_at"]) <= now_ep
             dead_pid = r["pid"] is not None and int(r["pid"]) > 0 and not common.pid_alive(int(r["pid"]))
             if expired or dead_pid:
-                conn.execute("DELETE FROM leases WHERE resource = ?", (r["resource"],))
+                self._delete_lease(conn, r["resource"])
                 reaped.append(r["resource"])
         return reaped
 
@@ -1457,6 +1487,7 @@ class BusStore:
         now_val = time.time() if now_ep is None else now_ep
         meta = json.loads(row["meta_json"])
         meta.pop("token", None)
+        meta.pop("guard", None)
         return {
             "resource": row["resource"],
             "owner": row["owner"],
@@ -1520,8 +1551,8 @@ class BusStore:
         clean_res = normalize_topic(resource)
         clean_owner = common.validate_agent_name(owner, "owner")
         session = common.validate_session(session) if session is not None else None
-        if meta and not meta.keys().isdisjoint(("session", "token")):
-            raise ValueError("the lease metadata keys 'session' and 'token' are reserved")
+        if meta and not meta.keys().isdisjoint(("session", "token", "guard")):
+            raise ValueError("the lease metadata keys 'session', 'token' and 'guard' are reserved")
         ttl = max(1.0, float(ttl_s))
 
         with self._write_tx() as conn:
@@ -1536,6 +1567,8 @@ class BusStore:
                 self._check_holder(existing, clean_owner, session, token)
                 kept = json.loads(existing["meta_json"])
                 fence = {k: kept[k] for k in ("session", "token") if k in kept}
+                if "guard" in kept:  # The holder of an unguarded lease may be an older client.
+                    fence["guard"] = kept["guard"] + 1
                 conn.execute(
                     """
                     UPDATE leases SET purpose = ?, pid = ?, expires_at = ?, renewed_at = ?, meta_json = ?
@@ -1551,7 +1584,7 @@ class BusStore:
                     ),
                 )
             else:
-                fence = {"token": uuid.uuid4().hex}
+                fence = {"token": uuid.uuid4().hex, "guard": 1}
                 if session is not None:
                     fence["session"] = session
                 conn.execute(
@@ -1593,7 +1626,7 @@ class BusStore:
                 return False
             if not force:
                 self._check_holder(existing, clean_owner, session, token)
-            conn.execute("DELETE FROM leases WHERE resource = ?", (clean_res,))
+            self._delete_lease(conn, clean_res)
             return True
 
     def get_lease(self, resource: str) -> dict[str, Any] | None:
