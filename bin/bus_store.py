@@ -370,6 +370,14 @@ class BusStore:
             )
             """,
             """
+            CREATE TABLE IF NOT EXISTS seen (
+                agent TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                at TEXT NOT NULL,
+                PRIMARY KEY (agent, seq)
+            ) WITHOUT ROWID
+            """,
+            """
             CREATE TABLE IF NOT EXISTS cursors (
                 agent TEXT PRIMARY KEY,
                 last_seq INTEGER NOT NULL DEFAULT 0,
@@ -451,6 +459,9 @@ class BusStore:
             conn.execute(ledger.SCHEMA)
             for stmt in LEASE_GUARDS:
                 conn.execute(stmt)
+            # Nobody recorded who saw the messages up to here, so nothing is claimed about them.
+            conn.execute("INSERT OR IGNORE INTO meta(key, value) "
+                         "SELECT 'seen_since', CAST(COALESCE(MAX(seq), 0) AS TEXT) FROM messages")
             for stmt in records.SCHEMA:
                 conn.execute(stmt)
 
@@ -498,7 +509,7 @@ class BusStore:
         if self.db_path.is_file():
             with self._read_conn() as conn:
                 required = {"reply_cancellations", "reply_closures", "env_spans", "env_variants", "v1_imports",
-                            "knowledge_events", "record_events", "watches",
+                            "knowledge_events", "record_events", "watches", "seen",
                             "lease_guard_delete", "lease_guard_update"}
                 names = conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger')")
                 if required.issubset(row[0] for row in names):
@@ -1243,7 +1254,30 @@ class BusStore:
             self._attach_closures(conn, msgs)
         if consume and scanned > cursor_seq:
             self.set_cursor(clean_agent, scanned, inbox=to_me_only)
+        if clean_agent:
+            self._mark_seen(clean_agent, msgs)
         return msgs
+
+    def _mark_seen(self, agent: str, msgs: list[dict[str, Any]]) -> None:
+        """Note that these messages were handed to the agent, whatever filter or cursor it uses.
+
+        Only a note for the sender: a store that cannot be written must not stop a read.
+        """
+        seqs = [m["seq"] for m in msgs if m["from"] != agent]
+        if not seqs:
+            return
+        with contextlib.suppress(sqlite3.OperationalError):
+            with self._read_conn() as conn:
+                since = int(self._get_meta(conn, "seen_since", "0"))
+                known = {r[0] for r in conn.execute("SELECT seq FROM seen WHERE agent=? AND seq>=?",
+                                                    (agent, min(seqs)))}
+            fresh = [s for s in seqs if s > since and s not in known]
+            if fresh:
+                ts = now_iso()
+                with self._write_tx() as conn:
+                    conn.executemany("INSERT OR IGNORE INTO seen VALUES (?,?,?)", [(agent, s, ts) for s in fresh])
+                    # No new row: a reader is not a peer that messages are sent to by default.
+                    conn.execute("UPDATE cursors SET updated_at=? WHERE agent=?", (ts, agent))
 
     def set_cursor(self, agent: str, last_seq: int, status: str = "idle", *, inbox: bool = False) -> None:
         self.ensure_initialized()
@@ -1805,6 +1839,16 @@ class BusStore:
             latest_seq = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM messages").fetchone()[0])
             total_msgs = int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
             total_blobs = int(conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0])
+            since = int(self._get_meta(conn, "seen_since", "0"))
+            unseen: dict[str, int] = {}
+            agents = [r["agent"] for r in conn.execute("SELECT agent FROM cursors")]
+            shown = {(r[0], r[1]) for r in conn.execute("SELECT agent, seq FROM seen")}
+            for r in conn.execute("SELECT seq, from_agent, to_agents FROM messages WHERE seq>?", (since,)):
+                target = {"to": json.loads(r["to_agents"])}
+                for name in agents:
+                    if (name != r["from_agent"] and (name, r["seq"]) not in shown
+                            and common.is_addressed_to(target, name)):
+                        unseen[name] = unseen.get(name, 0) + 1
             cursors = [
                 {
                     "agent": r["agent"],
@@ -1812,6 +1856,7 @@ class BusStore:
                     "inbox_seq": int(r["inbox_seq"]),
                     "updated_at": r["updated_at"],
                     "status": r["status"],
+                    "unseen": unseen.get(r["agent"], 0),
                 }
                 for r in conn.execute("SELECT * FROM cursors ORDER BY agent ASC").fetchall()
             ]
@@ -1822,6 +1867,14 @@ class BusStore:
                              for r in conn.execute("SELECT to_agents FROM messages WHERE seq>? AND from_agent!=?",
                                                    (inbox, clean_agent)))
                 pending = self._pending(conn, clean_agent)
+                # The same obligations from the other side: who still owes this agent a reply.
+                awaiting = [
+                    {"seq": p["seq"], "topic": p["topic"], "from": name,
+                     "seen": None if p["seq"] <= since else (name, p["seq"]) in shown}
+                    for name in agents if name != clean_agent
+                    for p in self._pending(conn, name) if p["from"] == clean_agent
+                ]
+                awaiting.sort(key=lambda a: (a["seq"], a["from"]))
             in_force = records.in_force(conn)
             open_findings = records.open_for(conn, clean_agent)
             unchecked = [f"{f['id']}@{f['closed']['revision']}" for f in records.to_check(conn, clean_agent)] \
@@ -1839,7 +1892,7 @@ class BusStore:
         }
         if clean_agent:
             snap.update(agent=clean_agent, unread_count=unread, pending_reply_count=len(pending),
-                        pending_replies=pending, findings_to_check=unchecked)
+                        pending_replies=pending, awaiting_replies=awaiting, findings_to_check=unchecked)
         return snap
 
     def export_markdown(self, out_dir: Path | None = None, since: int = 0) -> int:
