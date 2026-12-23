@@ -353,6 +353,19 @@ class LeaseTests(unittest.TestCase):
         with self.s._read_conn() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM lease_queue").fetchone()[0], 0)
 
+    def test_existing_db_without_new_tables_upgrades_on_first_use(self):
+        # Simulate an ae0ab03 database missing lease_queue and closing_sent.
+        with self.s._write_tx() as conn:
+            conn.execute("DROP TABLE IF EXISTS lease_queue")
+            conn.execute("DROP TABLE IF EXISTS closing_sent")
+        fresh = BusStore(self.path)
+        got = fresh.acquire_lease(resource="upg", owner="ann")
+        self.assertEqual(got["owner"], "ann")
+        self.assertTrue(fresh.release_lease(resource="upg", owner="ann", token=got["token"]))
+        last = fresh.send(sender="ann", recipients=["ben"], act_or_kind="stat", topic="upg", body="hi", step_budget=0)
+        c = fresh.send(sender="ben", recipients=["ann"], act_or_kind="ack", in_reply_to=last["seq"], needs_reply=False, body="ok")
+        self.assertEqual(c["step_budget"], 0)
+
     def test_killed_waiter_with_living_job_pid_is_reaped(self):
         living_job_pid = os.getpid()
         self.take("h", owner="holder", ttl_s=30)
