@@ -281,6 +281,116 @@ class LeaseTests(unittest.TestCase):
                 self.take(bad)
         self.assertIsNone(common.resolve_session())
 
+    def test_fifo_queue_two_processes_and_immediate_refusal(self):
+        # Hold the lease while two subprocess waiters enqueue in order.
+        self.take("h", owner="holder", ttl_s=30)
+        p1 = subprocess.Popen(
+            [sys.executable, "-I", "-B", str(BIN / "bus.py"), "lease", "--dir", str(self.path),
+             "acquire", "-r", "box", "--owner", "w1", "--wait", "10"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with self.s._read_conn() as conn:
+                if conn.execute("SELECT COUNT(*) FROM lease_queue WHERE owner='w1'").fetchone()[0] == 1:
+                    break
+            time.sleep(0.02)
+        p2 = subprocess.Popen(
+            [sys.executable, "-I", "-B", str(BIN / "bus.py"), "lease", "--dir", str(self.path),
+             "acquire", "-r", "box", "--owner", "w2", "--wait", "10"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        while time.monotonic() < deadline:
+            with self.s._read_conn() as conn:
+                if conn.execute("SELECT COUNT(*) FROM lease_queue WHERE owner='w2'").fetchone()[0] == 1:
+                    break
+            time.sleep(0.02)
+        # Holder can still renew while tickets wait.
+        self.assertTrue(self.take("h", owner="holder", ttl_s=30)["renewed"])
+        # Release: immediate acquire by newcomer MUST refuse while w1/w2 wait.
+        self.assertTrue(self.free("h", owner="holder"))
+        with self.assertRaisesRegex(LeaseConflictError, "waiting FIFO ticket"):
+            self.take("c", owner="cutter")
+        out1, err1 = p1.communicate(timeout=10)
+        self.assertEqual(p1.returncode, 0, err1)
+        self.assertEqual(json.loads(out1)["owner"], "w1")
+        # w2 must still be waiting until w1 releases.
+        self.assertIsNone(p2.poll())
+        self.assertTrue(self.free(owner="w1"))
+        out2, err2 = p2.communicate(timeout=10)
+        self.assertEqual(p2.returncode, 0, err2)
+        self.assertEqual(json.loads(out2)["owner"], "w2")
+        self.assertTrue(self.free(owner="w2"))
+
+    def test_killed_waiter_and_expired_ticket_are_reaped(self):
+        self.take("h", owner="holder", ttl_s=30)
+        p = subprocess.Popen(
+            [sys.executable, "-I", "-B", str(BIN / "bus.py"), "lease", "--dir", str(self.path),
+             "acquire", "-r", "box", "--owner", "deadw", "--wait", "30"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with self.s._read_conn() as conn:
+                if conn.execute("SELECT COUNT(*) FROM lease_queue WHERE owner='deadw'").fetchone()[0] == 1:
+                    break
+            time.sleep(0.02)
+        p.kill()
+        p.wait(timeout=5)
+        if p.stdout:
+            p.stdout.close()
+        if p.stderr:
+            p.stderr.close()
+        # Also insert an expired ticket directly.
+        with self.s._write_tx() as conn:
+            conn.execute(
+                "INSERT INTO lease_queue(resource, owner, session, pid, enqueued_at, expires_at) VALUES (?,?,?,?,?,?)",
+                ("box", "stale", None, None, "2020-01-01T00:00:00Z", 1.0),
+            )
+        self.assertTrue(self.free("h", owner="holder"))
+        got = self.take("ok", owner="next")
+        self.assertEqual(got["owner"], "next")
+        with self.s._read_conn() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM lease_queue").fetchone()[0], 0)
+
+    def test_old_client_bypass_leaves_waiter_queued_until_released(self):
+        self.take("h", owner="holder", ttl_s=30)
+        p = subprocess.Popen(
+            [sys.executable, "-I", "-B", str(BIN / "bus.py"), "lease", "--dir", str(self.path),
+             "acquire", "-r", "box", "--owner", "waiter", "--wait", "10"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with self.s._read_conn() as conn:
+                if conn.execute("SELECT COUNT(*) FROM lease_queue WHERE owner='waiter'").fetchone()[0] == 1:
+                    break
+            time.sleep(0.02)
+        # Simulate an older client bypassing lease_queue directly into leases.
+        with self.s._write_tx() as conn:
+            conn.execute(
+                "UPDATE leases SET owner='oldclient', expires_at=?, meta_json='{}' WHERE resource='box'",
+                (time.time() + 30.0,),
+            )
+        time.sleep(0.4)
+        self.assertIsNone(p.poll(), "waiter must stay queued while old client holds lease")
+        self.assertTrue(self.free(owner="oldclient", force=True))
+        out, err = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertEqual(json.loads(out)["owner"], "waiter")
+        self.assertTrue(self.free(owner="waiter"))
+
+    def test_wait_validation_and_timeout(self):
+        with self.assertRaises(ValueError):
+            self.take(wait_s=-1.0)
+        with self.assertRaises(ValueError):
+            self.take(token="abc", wait_s=1.0)
+        self.take("h", owner="holder")
+        with self.assertRaises(LeaseConflictError):
+            self.take("w", owner="waiter", wait_s=0.1, poll_interval_s=0.05)
+        with self.s._read_conn() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM lease_queue").fetchone()[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

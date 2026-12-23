@@ -355,6 +355,9 @@ def cmd_lease(args: argparse.Namespace) -> int:
             if not owner:
                 print("bus lease: --owner or BUS_FROM is required", file=sys.stderr)
                 return 2
+            if args.wait is not None and args.action != "acquire":
+                print("bus lease: --wait is only valid for acquire", file=sys.stderr)
+                return 2
             lease = store.acquire_lease(
                 resource=args.resource,
                 owner=owner,
@@ -363,6 +366,7 @@ def cmd_lease(args: argparse.Namespace) -> int:
                 pid=args.pid,
                 session=session,
                 token=args.token,
+                wait_s=args.wait,
             )
             print(json.dumps(lease, indent=2, ensure_ascii=False))
             return 0
@@ -709,6 +713,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--owner", default=None)
     sp.add_argument("--purpose", default="")
     sp.add_argument("--ttl", type=float, default=600.0)
+    sp.add_argument("--wait", type=float, default=None, help="acquire: wait up to SECONDS in a FIFO queue")
     sp.add_argument("--pid", type=int, default=None)
     sp.add_argument("--session", help="Which session of the owner is asking (default: BUS_SESSION or the id set by the host)")
     sp.add_argument("--token", help="Token printed by acquire: renew or release exactly that acquisition")
