@@ -353,6 +353,54 @@ class LeaseTests(unittest.TestCase):
         with self.s._read_conn() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM lease_queue").fetchone()[0], 0)
 
+    def test_killed_waiter_with_living_job_pid_is_reaped(self):
+        living_job_pid = os.getpid()
+        self.take("h", owner="holder", ttl_s=30)
+        p = subprocess.Popen(
+            [sys.executable, "-I", "-B", str(BIN / "bus.py"), "lease", "--dir", str(self.path),
+             "acquire", "-r", "box", "--owner", "deadw", "--pid", str(living_job_pid), "--wait", "40"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with self.s._read_conn() as conn:
+                row = conn.execute("SELECT pid FROM lease_queue WHERE owner='deadw'").fetchone()
+                if row is not None:
+                    self.assertEqual(int(row["pid"]), p.pid, "ticket must track waiter PID, not job --pid")
+                    break
+            time.sleep(0.02)
+        p.kill()
+        p.wait(timeout=5)
+        if p.stdout:
+            p.stdout.close()
+        if p.stderr:
+            p.stderr.close()
+        self.assertTrue(self.free("h", owner="holder"))
+        got = self.take("ok", owner="next", pid=living_job_pid)
+        self.assertEqual((got["owner"], got["pid"]), ("next", living_job_pid))
+        with self.s._read_conn() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM lease_queue").fetchone()[0], 0)
+
+    def test_successful_waiter_stores_caller_job_pid_on_lease(self):
+        living_job_pid = os.getpid()
+        self.take("h", owner="holder", ttl_s=30)
+        p = subprocess.Popen(
+            [sys.executable, "-I", "-B", str(BIN / "bus.py"), "lease", "--dir", str(self.path),
+             "acquire", "-r", "box", "--owner", "w1", "--pid", str(living_job_pid), "--wait", "10"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with self.s._read_conn() as conn:
+                if conn.execute("SELECT COUNT(*) FROM lease_queue WHERE owner='w1'").fetchone()[0] == 1:
+                    break
+            time.sleep(0.02)
+        self.assertTrue(self.free("h", owner="holder"))
+        out, err = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertEqual(json.loads(out)["pid"], living_job_pid)
+        self.assertTrue(self.free(owner="w1"))
+
     def test_old_client_bypass_leaves_waiter_queued_until_released(self):
         self.take("h", owner="holder", ttl_s=30)
         p = subprocess.Popen(

@@ -1795,8 +1795,33 @@ class BusStore:
                 assert lease is not None
                 return lease
 
+        def _might_acquire_now(my_ticket: int) -> bool:
+            """Cheap read-only pre-check so waiters do not spam write transactions while blocked."""
+            with self._read_conn() as rconn:
+                now_val = time.time()
+                existing = rconn.execute("SELECT owner, pid, expires_at, meta_json FROM leases WHERE resource = ?", (clean_res,)).fetchone()
+                if existing is not None:
+                    expired = float(existing["expires_at"]) <= now_val
+                    dead_pid = existing["pid"] is not None and int(existing["pid"]) > 0 and not common.pid_alive(int(existing["pid"]))
+                    if not expired and not dead_pid:
+                        ex_meta = json.loads(existing["meta_json"])
+                        if not (existing["owner"] == clean_owner and ex_meta.get("session") == session):
+                            return False
+                ahead = rconn.execute(
+                    "SELECT ticket_id, pid, expires_at FROM lease_queue WHERE resource = ? AND ticket_id < ? ORDER BY ticket_id ASC",
+                    (clean_res, my_ticket),
+                ).fetchall()
+                for row in ahead:
+                    expired = float(row["expires_at"]) <= now_val
+                    dead_pid = row["pid"] is not None and int(row["pid"]) > 0 and not common.pid_alive(int(row["pid"]))
+                    if not expired and not dead_pid:
+                        return False
+                return True
+
         ticket_id: int | None = None
-        ticket_pid = pid if pid is not None else os.getpid()
+        # Always track the waiting CLI/caller process itself on the ticket so killing a waiter
+        # reaps its ticket even when --pid names a longer-lived job process (stored on the lease).
+        ticket_pid = os.getpid()
         deadline = time.monotonic() + wait_s
         try:
             with self._write_tx() as conn:
@@ -1833,6 +1858,8 @@ class BusStore:
                         holder=timed_out_err.holder,
                     )
                 time.sleep(min(poll_s, remaining))
+                if not _might_acquire_now(ticket_id):
+                    continue
                 with self._write_tx() as conn:
                     lease, _ = _try_once(conn, ticket_id)
                     if lease is not None:
