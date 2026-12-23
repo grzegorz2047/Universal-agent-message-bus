@@ -10,6 +10,7 @@ Provides four lossless/tunable projections over the same structured SQLite messa
 
 from __future__ import annotations
 
+import datetime
 import json
 from typing import Any
 
@@ -231,6 +232,22 @@ def format_markdown_message(msg: dict[str, Any]) -> str:
     return header + body
 
 
+def _age_s(timestamp: str, now: datetime.datetime) -> int | None:
+    """Seconds since then, or None if an imported timestamp cannot be read."""
+    try:
+        then = datetime.datetime.fromisoformat(timestamp)
+        return max(0, int((now - then.astimezone(datetime.timezone.utc)).total_seconds()))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _short_age(seconds: int) -> str:
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "m")):
+        if seconds >= size:
+            return f"{seconds // size}{unit}"
+    return f"{seconds}s"
+
+
 def format_sexp_status(snapshot: dict[str, Any]) -> str:
     """Render a complete bus operational snapshot into a tiny S-expression (~100-200 tokens)."""
     lines: list[str] = [
@@ -273,9 +290,12 @@ def format_sexp_status(snapshot: dict[str, Any]) -> str:
 
     cursors = snapshot.get("cursors") or []
     if cursors:
+        now = datetime.datetime.now(datetime.timezone.utc)
         cur_items = " ".join(
-            f"({_sexp_atom(c['agent'])} :seq {c['last_seq']} :inbox {c.get('inbox_seq', c['last_seq'])} :st {_sexp_atom(c['status'])})"
-            for c in cursors
+            f"({_sexp_atom(c['agent'])} :seq {c['last_seq']} :inbox {c.get('inbox_seq', c['last_seq'])} :st {_sexp_atom(c['status'])}"
+            + (f" :unseen {c['unseen']}" if c.get("unseen") else "")
+            + (f" :ago {_short_age(age)}" if age is not None else "") + ")"
+            for c, age in ((c, _age_s(c.get("updated_at"), now)) for c in cursors)
         )
         lines.append(f"  (agents {cur_items})")
 
@@ -286,6 +306,12 @@ def format_sexp_status(snapshot: dict[str, Any]) -> str:
             for p in pending[:8]
         )
         lines.append(f"  (pending {pend_items})")
+
+    awaiting = snapshot.get("awaiting_replies") or []
+    if awaiting:
+        state = {None: "", True: " :seen", False: " :unseen"}
+        items = " ".join(f"(#{a['seq']} {a['from']}{state[a['seen']]})" for a in awaiting[-8:])
+        lines.append(f"  (awaiting :n {len(awaiting)} {items})")
 
     # Old stores and unused features cost nothing in the briefing.
     named = snapshot.get("artifacts") or []

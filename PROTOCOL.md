@@ -123,6 +123,7 @@ Never coordinate exclusive hardware, benchmark slots, or heavy build machines th
 ## 6. Shared Blackboard (`state`) & Claim-Check Blobs (`blobs`)
 
 - **Start every session or wake-up with `bus_status`:** one call (~150 tokens) returns active leases, Blackboard keys, peer cursors, unread count, and pending `needs_reply` items.
+- **Look there before you ask a peer again.** For each agent `status` shows `:unseen` (messages for it that no `read` or `wait` under its name has returned) and `:ago` (since it last sent, waited or was shown something new). With `--agent`, `awaiting` lists your open requests with who owes the reply, `:seen` or `:unseen`. Seen means that the text was handed over, not that it was understood or accepted. Any filter counts, also `--since`. A message has neither mark if it is older than this record, and reads by an older program are not noted.
 - **Put living truth in the Blackboard (`bus_state`), not buried in chat:** track current build SHAs, task ownership, open blockers, and active configurations using versioned keys (`expected_version` prevents silent concurrent overwrites).
 - For repeated configuration and logs, share an explicit blob with `bus_blob(action="put")` and put its `@blob:<id>` in `refs`. Ordinary text can automatically share a run of 12 or more assignments on one line. Automatic extraction preserves the redacted original, including overwritten values. Use `--no-auto-dedup` or MCP `auto_dedup_env=false` to keep assignments inline.
 
