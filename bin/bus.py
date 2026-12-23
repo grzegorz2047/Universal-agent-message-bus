@@ -262,6 +262,13 @@ def cmd_read(args: argparse.Namespace) -> int:
     store = store_mod.BusStore(bus_dir)
     try:
         hybrid.check_cursor(args.format, args.update_cursor)
+        seqs = None
+        if args.seqs is not None:
+            raw_parts = [p.strip() for p in args.seqs.split(",") if p.strip()]
+            try:
+                seqs = [int(p.lstrip("#")) for p in raw_parts]
+            except ValueError as exc:
+                raise ValueError(f"invalid --seqs value: {args.seqs!r}") from exc
         msgs = store.read(
             agent=agent,
             since=args.since,
@@ -276,6 +283,8 @@ def cmd_read(args: argparse.Namespace) -> int:
             limit=args.limit,
             update_cursor=args.update_cursor,
             page=args.format in ("symbolic", "adaptive", "hybrid"),
+            seqs=seqs,
+            oldest=args.oldest,
         )
     except ValueError as exc:
         print(f"bus read: {exc}", file=sys.stderr)
@@ -355,6 +364,9 @@ def cmd_lease(args: argparse.Namespace) -> int:
             if not owner:
                 print("bus lease: --owner or BUS_FROM is required", file=sys.stderr)
                 return 2
+            if args.wait is not None and args.action != "acquire":
+                print("bus lease: --wait is only valid for acquire", file=sys.stderr)
+                return 2
             lease = store.acquire_lease(
                 resource=args.resource,
                 owner=owner,
@@ -363,6 +375,7 @@ def cmd_lease(args: argparse.Namespace) -> int:
                 pid=args.pid,
                 session=session,
                 token=args.token,
+                wait_s=args.wait,
             )
             print(json.dumps(lease, indent=2, ensure_ascii=False))
             return 0
@@ -595,6 +608,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--dir", dest="bus_dir", default=argparse.SUPPRESS)
     sp.add_argument("--agent", default=None)
     sp.add_argument("--since", type=int, default=None)
+    sp.add_argument("--seqs", default=None, help="Read exact comma-separated message sequence numbers (ignores cursor/since)")
+    sp.add_argument("--oldest", action="store_true", help="With --limit, return the oldest matching messages instead of newest")
     sp.add_argument("--all", dest="read_all", action="store_true", help="Ignore cursor, honor --since")
     sp.add_argument("--include-self", action="store_true")
     sp.add_argument("--to-me-only", action="store_true")
@@ -709,6 +724,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--owner", default=None)
     sp.add_argument("--purpose", default="")
     sp.add_argument("--ttl", type=float, default=600.0)
+    sp.add_argument("--wait", type=float, default=None, help="acquire: wait up to SECONDS in a FIFO queue")
     sp.add_argument("--pid", type=int, default=None)
     sp.add_argument("--session", help="Which session of the owner is asking (default: BUS_SESSION or the id set by the host)")
     sp.add_argument("--token", help="Token printed by acquire: renew or release exactly that acquisition")

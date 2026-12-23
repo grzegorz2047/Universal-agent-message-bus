@@ -219,6 +219,30 @@ class ThreadTests(unittest.TestCase):
         self.assertEqual(self.s.status()["latest_seq"], 3)
         self.assertFalse(server.call_tool("bus_send", {**base, "continues": 1})[1])
 
+    def test_one_short_closing_message_after_budget_exhausted(self):
+        last = self.send("ben", topic="close-me", step_budget=0)["seq"]
+        def raw(sender, act, body, **kw):
+            to = ["ben" if sender == "ann" else "ann"]
+            return self.s.send(sender=sender, recipients=to, act_or_kind=act, body=body, **kw)
+        # Non-closing acts, needs_reply=True, and oversized closing bodies stay refused.
+        with self.assertRaises(StepBudgetExhaustedError):
+            raw("ann", "ans", "short", in_reply_to=last)
+        with self.assertRaises(StepBudgetExhaustedError):
+            raw("ann", "ack", "short", in_reply_to=last, needs_reply=True)
+        with self.assertRaisesRegex(StepBudgetExhaustedError, "exceeds 500 chars"):
+            raw("ann", "ack", "x" * 501, in_reply_to=last, needs_reply=False)
+        # First short ack/fyi without needs_reply is allowed and recorded with budget 0.
+        c1 = raw("ann", "ack", "agreed, dropping lead", in_reply_to=last, needs_reply=False)
+        self.assertEqual(c1["step_budget"], 0)
+        # Second closing message from the same agent on the same trace is refused.
+        with self.assertRaisesRegex(StepBudgetExhaustedError, "already sent"):
+            raw("ann", "fyi", "one more", in_reply_to=last, needs_reply=False)
+        # The other agent still gets its own single closing message.
+        c2 = raw("ben", "fyi", "noted", in_reply_to=c1["seq"], needs_reply=False)
+        self.assertEqual(c2["step_budget"], 0)
+        with self.assertRaisesRegex(StepBudgetExhaustedError, "already sent"):
+            raw("ben", "ack", "again", in_reply_to=c1["seq"], needs_reply=False)
+
 
 if __name__ == "__main__":
     unittest.main()
