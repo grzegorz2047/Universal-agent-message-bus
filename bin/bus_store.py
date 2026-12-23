@@ -39,6 +39,7 @@ import bus_language as lang
 import bus_records as records
 
 SCHEMA_VERSION = 2
+CLOSING_MAX_CHARS = 500
 
 GUIDES = ("PROTOCOL.md", "SYMBOLIC.md", "HYBRID.md", "KNOWLEDGE.md")
 
@@ -425,6 +426,14 @@ class BusStore:
                 owner TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 ttl_expires_at REAL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS closing_sent (
+                trace_id TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                PRIMARY KEY (trace_id, agent)
             )
             """,
             """
@@ -1010,19 +1019,38 @@ class BusStore:
             if resolved_budget is None:
                 resolved_budget = default_budget
 
+            used_closing = False
             if resolved_budget < 0 and act != "esc" and not force:
-                raise StepBudgetExhaustedError(
-                    f"step_budget exhausted on trace {resolved_trace or '?'} (linked to #{linked}). "
-                    "Escalate with act='esc' (needs_reply=false) or pass force=True to reset budget."
-                )
+                closing_ok = False
+                closing_reason = ""
+                if act in ("ack", "fyi") and not needs_reply and resolved_trace:
+                    if len(clean_body) > CLOSING_MAX_CHARS:
+                        closing_reason = f" (closing {act} exceeds {CLOSING_MAX_CHARS} chars)"
+                    else:
+                        prior_close = conn.execute(
+                            "SELECT seq FROM closing_sent WHERE trace_id = ? AND agent = ?",
+                            (resolved_trace, clean_sender),
+                        ).fetchone()
+                        if prior_close is None:
+                            closing_ok = True
+                        else:
+                            closing_reason = f" (closing message already sent as #{prior_close['seq']})"
+                if closing_ok:
+                    resolved_budget = 0
+                    used_closing = True
+                else:
+                    raise StepBudgetExhaustedError(
+                        f"step_budget exhausted on trace {resolved_trace or '?'} (linked to #{linked}){closing_reason}. "
+                        "Escalate with act='esc' (needs_reply=false) or pass force=True to reset budget."
+                    )
 
             if continues is not None and needs_reply and resolved_budget <= 0 and act != "esc" and not force:
                 raise StepBudgetExhaustedError(
                     f"no step is left on trace {resolved_trace} for the reply that this message needs. "
                     "Ask in a new thread, escalate with act='esc' or pass force=True.")
 
-            # 2. Hard turn-cap enforcement per topic (only counts debate/work turns, not routine status/fyi/esc).
-            if eff_max_turns > 0 and act not in ("esc", "stat", "fyi", "ack") and not force:
+            # 2. Hard turn-cap enforcement per topic (only counts debate/work turns, not routine status/fyi/ack without needs_reply).
+            if eff_max_turns > 0 and act not in ("esc", "stat") and not (act in ("fyi", "ack") and not needs_reply) and not force:
                 prior_rows = conn.execute(
                     """
                     SELECT seq, act, refs, verified FROM messages
@@ -1122,6 +1150,11 @@ class BusStore:
                 ),
             )
             seq = int(cur.lastrowid)
+            if used_closing:
+                conn.execute(
+                    "INSERT INTO closing_sent(trace_id, agent, seq) VALUES (?, ?, ?)",
+                    (resolved_trace, clean_sender, seq),
+                )
             self._record_spans(conn, seq, spans)
             if targets:
                 conn.executemany("INSERT INTO reply_closures(response_seq,request_seq,scope,already_closed) "
