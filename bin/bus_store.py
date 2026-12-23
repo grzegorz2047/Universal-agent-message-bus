@@ -536,7 +536,7 @@ class BusStore:
             with self._read_conn() as conn:
                 required = {"reply_cancellations", "reply_closures", "env_spans", "env_variants", "v1_imports",
                             "knowledge_events", "record_events", "watches", "seen",
-                            "lease_guard_delete", "lease_guard_update"}
+                            "lease_guard_delete", "lease_guard_update", "lease_queue", "closing_sent"}
                 names = conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger')")
                 if required.issubset(row[0] for row in names):
                     self._ready = True
