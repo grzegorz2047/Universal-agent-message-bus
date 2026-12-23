@@ -93,7 +93,7 @@ Universal-agent-message-bus/
     ├── test_bus_v2.py              # v2 SQLite WAL, guardrails, leases, blackboard, blobs, MCP & migration tests
     ├── test_knowledge.py           # Concurrent writes, provenance, rechecks, CLI and MCP
     ├── test_leases.py              # Sessions of one agent, tokens, older clients and launch scripts
-    ├── test_visibility.py          # Seen messages and activity
+    ├── test_visibility.py          # Seen messages, activity and outdated guides
     ├── test_records.py             # Versions in force, file checks, finding states, atomic sends and upgrades
     ├── test_hybrid.py              # Source recovery, cards, validation, CLI and MCP
     ├── test_threads.py             # Continuing a thread, topic of the parent and the step budget

@@ -314,6 +314,9 @@ def format_sexp_status(snapshot: dict[str, Any]) -> str:
         lines.append(f"  (awaiting :n {len(awaiting)} {items})")
 
     # Old stores and unused features cost nothing in the briefing.
+    stale = snapshot.get("stale_guides") or []
+    if stale:
+        lines.append(f"  (stale-guides {' '.join(stale)} :fix \"bus.py init --force-protocol\")")
     named = snapshot.get("artifacts") or []
     if named:
         rest = f" :more {len(named) - 12}" if len(named) > 12 else ""

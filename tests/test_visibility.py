@@ -1,8 +1,10 @@
-"""Who was shown a message and when an agent was last active."""
+"""Who was shown a message, when an agent was last active, and outdated guides next to the store."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -12,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "bin"
 sys.path.insert(0, str(BIN))
 import bus_codec as codec
-from bus_store import BusStore
+from bus_store import GUIDES, BusStore
 
 
 class VisibilityTests(unittest.TestCase):
@@ -103,6 +105,22 @@ class VisibilityTests(unittest.TestCase):
         self.send()
         self.s.read(agent="ben", since=0)
         self.assertRegex(codec.format_sexp_status(self.s.status()), r"\(ben [^)]*:ago \d+s\)")
+
+    def test_outdated_guides_are_named_and_kept(self):
+        def init(*args):
+            return subprocess.run([sys.executable, "-I", "-B", str(BIN / "bus.py"), "init", "--dir", str(self.path), *args],
+                                  capture_output=True, encoding="utf-8", timeout=20, env=os.environ)
+        self.assertEqual(self.s.stale_guides(), [])  # none copied
+        self.assertEqual(init().stderr, "")
+        copy = self.path / GUIDES[0]
+        copy.write_bytes(copy.read_bytes().replace(b"\r\n", b"\n"))
+        self.assertEqual(self.s.stale_guides(), [])
+        copy.write_text("my notes", encoding="utf-8")
+        self.assertIn(f"(stale-guides {GUIDES[0]} ", codec.format_sexp_status(self.s.status()))
+        self.assertIn(GUIDES[0], init().stderr)
+        self.assertEqual(copy.read_text(encoding="utf-8"), "my notes")
+        self.assertEqual(init("--force-protocol").stderr, "")
+        self.assertEqual(self.s.stale_guides(), [])
 
 
 if __name__ == "__main__":
