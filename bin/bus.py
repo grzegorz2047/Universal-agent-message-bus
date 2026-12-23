@@ -89,11 +89,13 @@ def cmd_init(args: argparse.Namespace) -> int:
         default_step_budget=args.step_budget,
     )
 
-    for filename in ("PROTOCOL.md", "SYMBOLIC.md", "HYBRID.md", "KNOWLEDGE.md"):
-        repo_protocol = Path(__file__).resolve().parent.parent / filename
-        dst_protocol = bus_dir / filename
-        if repo_protocol.is_file() and (args.force_protocol or not dst_protocol.exists()):
-            shutil.copy2(repo_protocol, dst_protocol)
+    for _, source, copy in store.guides():
+        if args.force_protocol or not copy.exists():
+            shutil.copy2(source, copy)
+    stale = store.stale_guides()
+    if stale:
+        print(f"bus init: {', '.join(stale)} in {bus_dir} differ from this program's version. "
+              "--force-protocol replaces them.", file=sys.stderr)
 
     print(f"Initialized v2 agent bus (SQLite WAL) at: {bus_dir}")
     if agents:

@@ -40,6 +40,8 @@ import bus_records as records
 
 SCHEMA_VERSION = 2
 
+GUIDES = ("PROTOCOL.md", "SYMBOLIC.md", "HYBRID.md", "KNOWLEDGE.md")
+
 # A client from before sessions releases or renews any lease of its agent name. It cannot be
 # changed any more, but the store can refuse the write. The current program counts "guard" up in
 # every write to a lease, and drops it before a delete. Expired leases and those with a pid may
@@ -1279,6 +1281,22 @@ class BusStore:
                     # No new row: a reader is not a peer that messages are sent to by default.
                     conn.execute("UPDATE cursors SET updated_at=? WHERE agent=?", (ts, agent))
 
+    def guides(self) -> list[tuple[str, Path, Path]]:
+        """Name, source and copy of each guide that this program brings along."""
+        root = Path(__file__).resolve().parent.parent
+        return [(name, root / name, self.bus_dir / name) for name in GUIDES if (root / name).is_file()]
+
+    def stale_guides(self) -> list[str]:
+        """Copies next to the store that differ from the guides of this program, line ends aside."""
+        def text(path: Path) -> bytes:
+            return path.read_bytes().replace(b"\r\n", b"\n")
+        stale = []
+        for name, source, copy in self.guides():
+            with contextlib.suppress(OSError):
+                if copy.is_file() and text(copy) != text(source):
+                    stale.append(name)
+        return stale
+
     def set_cursor(self, agent: str, last_seq: int, status: str = "idle", *, inbox: bool = False) -> None:
         self.ensure_initialized()
         clean = common.validate_agent_name(agent, "agent")
@@ -1887,6 +1905,7 @@ class BusStore:
             "leases": leases,
             "state": state,
             "cursors": cursors,
+            "stale_guides": self.stale_guides(),
             "artifacts": [f"{a['name']}@{a['version']}" for a in in_force],
             "open_findings": [{k: f[k] for k in ("id", "severity", "topic", "owner")} for f in open_findings],
         }
