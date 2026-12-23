@@ -403,6 +403,21 @@ class BusStore:
             )
             """,
             """
+            CREATE TABLE IF NOT EXISTS lease_queue (
+                ticket_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                resource TEXT NOT NULL,
+                owner TEXT NOT NULL,
+                session TEXT,
+                pid INTEGER,
+                enqueued_at TEXT NOT NULL,
+                expires_at REAL NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_lease_queue_resource_ticket
+                ON lease_queue(resource, ticket_id)
+            """,
+            """
             CREATE TABLE IF NOT EXISTS state (
                 key TEXT PRIMARY KEY,
                 value_json TEXT NOT NULL,
@@ -1533,6 +1548,34 @@ class BusStore:
                 reaped.append(r["resource"])
         return reaped
 
+    def _reap_stale_tickets(self, conn: sqlite3.Connection, now_ep: float | None = None) -> int:
+        now_val = time.time() if now_ep is None else now_ep
+        rows = conn.execute("SELECT ticket_id, pid, expires_at FROM lease_queue").fetchall()
+        dead: list[int] = []
+        for r in rows:
+            expired = float(r["expires_at"]) <= now_val
+            dead_pid = r["pid"] is not None and int(r["pid"]) > 0 and not common.pid_alive(int(r["pid"]))
+            if expired or dead_pid:
+                dead.append(int(r["ticket_id"]))
+        if dead:
+            conn.executemany("DELETE FROM lease_queue WHERE ticket_id = ?", [(t,) for t in dead])
+        return len(dead)
+
+    @staticmethod
+    def _row_to_ticket(row: sqlite3.Row, now_ep: float | None = None) -> dict[str, Any]:
+        now_val = time.time() if now_ep is None else now_ep
+        return {
+            "resource": row["resource"],
+            "owner": row["owner"],
+            "session": row["session"],
+            "purpose": "queued",
+            "ticket_id": int(row["ticket_id"]),
+            "pid": row["pid"],
+            "enqueued_at": row["enqueued_at"],
+            "expires_at": float(row["expires_at"]),
+            "ttl_remaining_s": max(0.0, round(float(row["expires_at"]) - now_val, 2)),
+        }
+
     @staticmethod
     def _row_to_lease(row: sqlite3.Row, now_ep: float | None = None) -> dict[str, Any]:
         """Never contains the token. Only the acquirer learns it, from acquire_lease."""
@@ -1593,11 +1636,16 @@ class BusStore:
         meta: dict[str, Any] | None = None,
         session: str | None = None,
         token: str | None = None,
+        wait_s: float | None = None,
+        poll_interval_s: float = 0.25,
     ) -> dict[str, Any]:
         """Atomically acquire an exclusive lease, or renew the caller's own (reaps expired/dead-PID holders).
 
         With a token this only ever renews that acquisition. If the lease was lost in the
         meantime, taking it again would hide that somebody else may have used the resource.
+        With ``wait_s`` set, enqueue a FIFO ticket in ``lease_queue`` and wait up to ``wait_s``
+        seconds for the lease to be free and this ticket to reach the head. Immediate acquires
+        (``wait_s=None``) refuse with ``LeaseConflictError`` while any live ticket is waiting.
         """
         self.ensure_initialized()
         clean_res = normalize_topic(resource)
@@ -1605,18 +1653,28 @@ class BusStore:
         session = common.validate_session(session) if session is not None else None
         if meta and not meta.keys().isdisjoint(("session", "token", "guard")):
             raise ValueError("the lease metadata keys 'session', 'token' and 'guard' are reserved")
+        if wait_s is not None:
+            wait_s = float(wait_s)
+            if wait_s < 0:
+                raise ValueError("wait_s must be nonnegative")
+            if token is not None:
+                raise ValueError("cannot combine wait_s with token")
         ttl = max(1.0, float(ttl_s))
+        poll_s = max(0.02, float(poll_interval_s))
 
-        with self._write_tx() as conn:
+        def _try_once(conn: sqlite3.Connection, my_ticket: int | None) -> tuple[dict[str, Any] | None, LeaseConflictError | None]:
             reaped = self._reap_stale_leases(conn)
-            # Only now: waiting for another writer must not use up the lease.
             now_ep = time.time()
+            self._reap_stale_tickets(conn, now_ep)
             ts = now_iso()
             existing = conn.execute("SELECT * FROM leases WHERE resource = ?", (clean_res,)).fetchone()
             if not existing and token is not None:
                 raise LeaseLostError(f"lease on '{clean_res}' was lost: it expired or was released")
             if existing:
-                self._check_holder(existing, clean_owner, session, token)
+                try:
+                    self._check_holder(existing, clean_owner, session, token)
+                except LeaseConflictError as err:
+                    return None, err
                 kept = json.loads(existing["meta_json"])
                 fence = {k: kept[k] for k in ("session", "token") if k in kept}
                 if "guard" in kept:  # The holder of an unguarded lease may be an older client.
@@ -1636,6 +1694,17 @@ class BusStore:
                     ),
                 )
             else:
+                head = conn.execute(
+                    "SELECT * FROM lease_queue WHERE resource = ? ORDER BY ticket_id ASC LIMIT 1",
+                    (clean_res,),
+                ).fetchone()
+                if head is not None and (my_ticket is None or int(head["ticket_id"]) != my_ticket):
+                    queued = self._row_to_ticket(head, now_ep)
+                    return None, LeaseConflictError(
+                        f"resource '{clean_res}' has a waiting FIFO ticket #{queued['ticket_id']} "
+                        f"for '{queued['owner']}' session {queued['session'] or 'unknown'}",
+                        holder=queued,
+                    )
                 fence = {"token": uuid.uuid4().hex, "guard": 1}
                 if session is not None:
                     fence["session"] = session
@@ -1655,13 +1724,72 @@ class BusStore:
                         json.dumps({**(meta or {}), **fence}, ensure_ascii=False),
                     ),
                 )
+            if my_ticket is not None:
+                conn.execute("DELETE FROM lease_queue WHERE ticket_id = ?", (my_ticket,))
             row = conn.execute("SELECT * FROM leases WHERE resource = ?", (clean_res,)).fetchone()
             lease = self._row_to_lease(row, now_ep)
             lease["reaped"] = reaped
             lease["renewed"] = existing is not None
             if "token" in fence:
                 lease["token"] = fence["token"]
-            return lease
+            return lease, None
+
+        if wait_s is None:
+            with self._write_tx() as conn:
+                lease, err = _try_once(conn, None)
+                if err is not None:
+                    raise err
+                assert lease is not None
+                return lease
+
+        ticket_id: int | None = None
+        ticket_pid = pid if pid is not None else os.getpid()
+        deadline = time.monotonic() + wait_s
+        try:
+            with self._write_tx() as conn:
+                lease, err = _try_once(conn, None)
+                if lease is not None:
+                    return lease
+                if wait_s == 0:
+                    assert err is not None
+                    raise err
+                now_ep = time.time()
+                cur = conn.execute(
+                    """
+                    INSERT INTO lease_queue(resource, owner, session, pid, enqueued_at, expires_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (clean_res, clean_owner, session, ticket_pid, now_iso(), now_ep + wait_s + 5.0),
+                )
+                ticket_id = int(cur.lastrowid)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out_err: LeaseConflictError | None = None
+                    with self._write_tx() as conn:
+                        lease, err = _try_once(conn, ticket_id)
+                        if lease is not None:
+                            ticket_id = None
+                            return lease
+                        conn.execute("DELETE FROM lease_queue WHERE ticket_id = ?", (ticket_id,))
+                        ticket_id = None
+                        assert err is not None
+                        timed_out_err = err
+                    raise LeaseConflictError(
+                        f"timed out after {wait_s:.2f}s waiting for lease '{clean_res}': {timed_out_err}",
+                        holder=timed_out_err.holder,
+                    )
+                time.sleep(min(poll_s, remaining))
+                with self._write_tx() as conn:
+                    lease, _ = _try_once(conn, ticket_id)
+                    if lease is not None:
+                        ticket_id = None
+                        return lease
+        finally:
+            if ticket_id is not None:
+                with contextlib.suppress(sqlite3.OperationalError):
+                    with self._write_tx() as conn:
+                        conn.execute("DELETE FROM lease_queue WHERE ticket_id = ?", (ticket_id,))
 
     def release_lease(self, *, resource: str, owner: str | None = None, force: bool = False,
                       session: str | None = None, token: str | None = None) -> bool:
