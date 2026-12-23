@@ -1203,6 +1203,8 @@ class BusStore:
         page: bool = False,
         topics: Iterable[str] = (),
         not_topics: Iterable[str] = (),
+        seqs: Iterable[int] | None = None,
+        oldest: bool = False,
     ) -> list[dict[str, Any]]:
         """Read one snapshot. Cursor-consuming reads always take the oldest page."""
         self.ensure_initialized()
@@ -1213,6 +1215,24 @@ class BusStore:
             raise ValueError("limit must be nonnegative")
         if pending_only and not clean_agent:
             raise ValueError("pending_only requires an agent")
+        if seqs is not None:
+            if update_cursor:
+                raise ValueError("update_cursor cannot be combined with seqs")
+            wanted_seqs = sorted({int(s) for s in seqs})
+            if any(s <= 0 for s in wanted_seqs):
+                raise ValueError("seqs must contain positive integers")
+            if not wanted_seqs:
+                return []
+            with self._read_conn() as conn:
+                ids = ",".join(str(s) for s in wanted_seqs)
+                rows = conn.execute(f"SELECT * FROM messages WHERE seq IN ({ids}) ORDER BY seq ASC").fetchall()
+                msgs = [self._row_to_msg(r) for r in rows]
+                if limit:
+                    msgs = msgs[:limit] if oldest else msgs[-limit:]
+                self._attach_closures(conn, msgs)
+            if clean_agent:
+                self._mark_seen(clean_agent, msgs)
+            return msgs
         filtered = read_all or since is not None or topic or trace_id or act or needs_reply_only or pending_only
         filtered = filtered or topics or not_topics
         consume = update_cursor and not filtered
@@ -1264,10 +1284,10 @@ class BusStore:
                 if clean_agent and to_me_only and not common.is_addressed_to({"to": json.loads(row["to_agents"])}, clean_agent):
                     continue
                 msgs.append(self._row_to_msg(row))
-                if (page or consume or pending_only) and limit and len(msgs) == limit:
+                if (page or consume or pending_only or oldest) and limit and len(msgs) == limit:
                     break
             if limit:
-                msgs = msgs[-limit:]
+                msgs = msgs[:limit] if oldest else msgs[-limit:]
             self._attach_closures(conn, msgs)
         if consume and scanned > cursor_seq:
             self.set_cursor(clean_agent, scanned, inbox=to_me_only)
