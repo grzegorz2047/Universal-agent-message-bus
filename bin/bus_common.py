@@ -31,6 +31,24 @@ def validate_agent_name(name: str, label: str = "agent") -> str:
     return cleaned
 
 
+SESSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+# Set by agent hosts. BUS_SESSION wins, so any other host can name its session too.
+SESSION_ENV = ("BUS_SESSION", "CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID")
+
+
+def resolve_session(explicit: str | None = None) -> str | None:
+    """Which run of an agent is asking. None if the host does not say."""
+    raw = explicit if explicit is not None else next(
+        (v for v in (os.environ.get(name, "").strip() for name in SESSION_ENV) if v), None)
+    return None if raw is None else validate_session(raw)
+
+
+def validate_session(session: str) -> str:
+    if not isinstance(session, str) or not SESSION_RE.fullmatch(session):
+        raise ValueError("a session id has up to 128 letters, digits and ._:- characters")
+    return session
+
+
 def parse_bool_flag(raw: str) -> bool:
     val = raw.strip().lower()
     if val in ("true", "yes", "1", "y", "on"):
@@ -117,6 +135,22 @@ def next_seq_locked(bus_dir: Path) -> int:
     return n
 
 
+def _yaml_scalar(value: str) -> str:
+    """Safely format a YAML scalar, quoting if it contains special YAML syntax characters."""
+    cleaned = value.replace("\r\n", " ").replace("\n", " ").strip()
+    if not cleaned:
+        return '""'
+    needs_quote = (
+        any(ch in cleaned for ch in (":", "#", ",", "[", "]", "{", "}", '"', "'", "\t"))
+        or cleaned[0] in ("-", "?", "&", "*", "!", "|", ">", "%", "@", "`")
+        or cleaned.lower() in ("true", "false", "yes", "no", "null", "none", "~")
+    )
+    if needs_quote:
+        escaped = cleaned.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return cleaned
+
+
 def format_frontmatter(
     *,
     seq: int,
@@ -130,8 +164,8 @@ def format_frontmatter(
     timestamp: str | None = None,
 ) -> str:
     ts = timestamp or datetime.datetime.now().astimezone().isoformat(timespec="seconds")
-    to_str = ", ".join(recipients)
-    refs_str = ", ".join(refs)
+    to_str = ", ".join(_yaml_scalar(r) for r in recipients)
+    refs_str = ", ".join(_yaml_scalar(r) for r in refs)
     nr_str = "true" if needs_reply else "false"
     return (
         "---\n"
@@ -142,7 +176,7 @@ def format_frontmatter(
         f"kind: {kind}\n"
         f"in_reply_to: {in_reply_to}\n"
         f"needs_reply: {nr_str}\n"
-        f"topic: {topic}\n"
+        f"topic: {_yaml_scalar(topic)}\n"
         f"refs: [{refs_str}]\n"
         "---\n"
     )
@@ -158,9 +192,10 @@ def _parse_yaml_list(val: str) -> list[str]:
     return [v.strip("'\"")] if v else []
 
 
-def parse_message(path: Path) -> dict[str, Any]:
+def parse_message(path: Path, *, preserve_body: bool = False, text: str | None = None) -> dict[str, Any]:
     """Parse YAML-subset frontmatter and body from a bus message file."""
-    text = path.read_text(encoding="utf-8")
+    if text is None:
+        text = path.read_text(encoding="utf-8")
     meta: dict[str, Any] = {}
     body = text
     lines = text.splitlines()
@@ -203,7 +238,10 @@ def parse_message(path: Path) -> dict[str, Any]:
                     else:
                         meta[key] = val.strip("'\"")
                         current_list_key = None
-            body = "\n".join(lines[end_idx + 1 :])
+            if preserve_body:
+                body = "".join(text.splitlines(keepends=True)[end_idx + 1:])
+            else:
+                body = "\n".join(lines[end_idx + 1 :])
     m = MESSAGE_FILE_RE.match(path.name)
     if "seq" not in meta and m:
         meta["seq"] = int(m.group(1))
@@ -250,12 +288,13 @@ def load_cursor_seq(bus_dir: Path, agent: str) -> int:
 def save_cursor(bus_dir: Path, agent: str, max_seq: int, seen_files: set[str]) -> None:
     ensure_bus_dirs(bus_dir)
     cursors_dir = bus_dir / "cursors"
-    cursor_tmp = cursors_dir / f".tmp-{agent}.txt"
+    pid = os.getpid()
+    cursor_tmp = cursors_dir / f".tmp-{agent}-{pid}.txt"
     cursor_dst = cursors_dir / f"{agent}.txt"
     cursor_tmp.write_text(f"{max_seq:04d}\n", encoding="utf-8")
     os.replace(cursor_tmp, cursor_dst)
 
-    seen_tmp = cursors_dir / f".tmp-{agent}-seen.txt"
+    seen_tmp = cursors_dir / f".tmp-{agent}-seen-{pid}.txt"
     seen_dst = cursors_dir / f"{agent}-seen.txt"
     sorted_seen = "\n".join(sorted(seen_files)) + ("\n" if seen_files else "")
     seen_tmp.write_text(sorted_seen, encoding="utf-8")
